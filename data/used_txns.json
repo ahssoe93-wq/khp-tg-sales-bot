@@ -1,0 +1,577 @@
+{
+ "01004348070737705917": {
+  "source": "qr",
+  "buyer": "latte__caffe__27_1_2027",
+  "server": "SG",
+  "file": "232930.jpg"
+ },
+ "01004354041013955344": {
+  "source": "qr",
+  "buyer": "Chrissy__3_1_2027",
+  "server": "JP",
+  "file": "234792.jpg"
+ },
+ "01004354071013373137": {
+  "source": "qr",
+  "buyer": "HeinHtet__3_3_2027",
+  "server": "JP",
+  "file": "234786.jpg"
+ },
+ "01004354011014276661": {
+  "source": "issued",
+  "buyer": "Ranger__3_1_2027",
+  "server": "JP",
+  "file": "2026-12-03.md"
+ },
+ "01004346000588600900": {
+  "source": "qr",
+  "file": "231465.jpg"
+ },
+ "01004342050403026775": {
+  "source": "qr",
+  "file": "231636.jpg"
+ },
+ "01004344030499007493": {
+  "source": "qr",
+  "file": "231658.jpg"
+ },
+ "01004346070598194837": {
+  "source": "qr",
+  "file": "231691.jpg"
+ },
+ "01004342050420980565": {
+  "source": "qr",
+  "file": "231701.jpg"
+ },
+ "01004346080598588198": {
+  "source": "qr",
+  "file": "231716.jpg"
+ },
+ "01004346070599492617": {
+  "source": "qr",
+  "file": "231744.jpg"
+ },
+ "01004346070605787527": {
+  "source": "qr",
+  "file": "231769.jpg"
+ },
+ "01004346020620238352": {
+  "source": "qr",
+  "file": "231822.jpg"
+ },
+ "01004346090628876159": {
+  "source": "qr",
+  "file": "231896.jpg"
+ },
+ "01004346010632680611": {
+  "source": "qr",
+  "file": "231965.jpg"
+ },
+ "01004346020633423862": {
+  "source": "qr",
+  "file": "231988.jpg"
+ },
+ "01004346050638085375": {
+  "source": "qr",
+  "file": "232045.jpg"
+ },
+ "01004347000647375480": {
+  "source": "qr",
+  "file": "232166.jpg"
+ },
+ "01004347080668899228": {
+  "source": "qr",
+  "file": "232251.jpg"
+ },
+ "01004347040672398304": {
+  "source": "qr",
+  "file": "232266.jpg"
+ },
+ "01004347020680559082": {
+  "source": "qr",
+  "file": "232358.jpg"
+ },
+ "01004347090684990879": {
+  "source": "qr",
+  "file": "232407.jpg"
+ },
+ "01004348040692513824": {
+  "source": "qr",
+  "file": "232573.jpg"
+ },
+ "01004348000701373900": {
+  "source": "qr",
+  "file": "232599.jpg"
+ },
+ "01004348000704374550": {
+  "source": "qr",
+  "file": "232621.jpg"
+ },
+ "01004348040704914854": {
+  "source": "qr",
+  "file": "232647.jpg"
+ },
+ "01004348030715082603": {
+  "source": "qr",
+  "file": "232746.jpg"
+ },
+ "01004348090739039239": {
+  "source": "qr",
+  "file": "232940.jpg"
+ },
+ "01004348080739181118": {
+  "source": "qr",
+  "file": "232948.jpg"
+ },
+ "01004349040752344494": {
+  "source": "qr",
+  "file": "233058.jpg"
+ },
+ "01004349090755589749": {
+  "source": "qr",
+  "file": "233087.jpg"
+ },
+ "01004349040761298604": {
+  "source": "qr",
+  "file": "233110.jpg"
+ },
+ "01004349030779832493": {
+  "source": "qr",
+  "file": "233208.jpg"
+ },
+ "01004349040781329464": {
+  "source": "qr",
+  "file": "233271.jpg"
+ },
+ "01004350070795660267": {
+  "source": "qr",
+  "file": "233458.jpg"
+ },
+ "01004350050805585815": {
+  "source": "qr",
+  "file": "233479.jpg"
+ },
+ "01004350060836736446": {
+  "source": "qr",
+  "file": "233585.jpg"
+ },
+ "01004350050837453025": {
+  "source": "qr",
+  "file": "233602.jpg"
+ },
+ "01004351070842057547": {
+  "source": "qr",
+  "file": "233644.jpg"
+ },
+ "01004351010847069501": {
+  "source": "qr",
+  "file": "233687.jpg"
+ },
+ "01004351090860254709": {
+  "source": "qr",
+  "file": "233754.jpg"
+ },
+ "01004351020860834842": {
+  "source": "qr",
+  "file": "233759.jpg"
+ },
+ "01004351010863080491": {
+  "source": "qr",
+  "file": "233786.jpg"
+ },
+ "01004351090863455249": {
+  "source": "qr",
+  "file": "233793.jpg"
+ },
+ "01004351040865562714": {
+  "source": "qr",
+  "file": "233795.jpg"
+ },
+ "01004351090871536949": {
+  "source": "qr",
+  "file": "233842.jpg"
+ },
+ "01004351050873451755": {
+  "source": "qr",
+  "file": "233854.jpg"
+ },
+ "01004351030885924813": {
+  "source": "qr",
+  "file": "233979.jpg"
+ },
+ "01004351060888964076": {
+  "source": "qr",
+  "file": "233993.jpg"
+ },
+ "01004352020910732942": {
+  "source": "qr",
+  "file": "234104.jpg"
+ },
+ "01004352050919686205": {
+  "source": "qr",
+  "file": "234129.jpg"
+ },
+ "01004352080921328008": {
+  "source": "qr",
+  "file": "234145.jpg"
+ },
+ "01004352040928049854": {
+  "source": "qr",
+  "file": "234162.jpg"
+ },
+ "01004352040930005674": {
+  "source": "qr",
+  "file": "234166.jpg"
+ },
+ "01004352050934864355": {
+  "source": "qr",
+  "file": "234199.jpg"
+ },
+ "01004352080951476498": {
+  "source": "qr",
+  "file": "234293.jpg"
+ },
+ "01004352040952406264": {
+  "source": "qr",
+  "file": "234312.jpg"
+ },
+ "01004353090961565299": {
+  "source": "qr",
+  "file": "234437.jpg"
+ },
+ "01004353000966168790": {
+  "source": "qr",
+  "file": "234451.jpg"
+ },
+ "01004353020966874162": {
+  "source": "qr",
+  "file": "234455.jpg"
+ },
+ "01004353080968318098": {
+  "source": "qr",
+  "file": "234465.jpg"
+ },
+ "01004353070971684057": {
+  "source": "qr",
+  "file": "234489.jpg"
+ },
+ "01004353000972070310": {
+  "source": "qr",
+  "file": "234500.jpg"
+ },
+ "01004353090976148209": {
+  "source": "qr",
+  "file": "234512.jpg"
+ },
+ "01004353050979254985": {
+  "source": "qr",
+  "file": "234536.jpg"
+ },
+ "01004353000979978140": {
+  "source": "qr",
+  "file": "234542.jpg"
+ },
+ "01004353070983908787": {
+  "source": "qr",
+  "file": "234552.jpg"
+ },
+ "01004353020988728632": {
+  "source": "qr",
+  "file": "234578.jpg"
+ },
+ "01004353050995022485": {
+  "source": "qr",
+  "file": "234610.jpg"
+ },
+ "01004353000995181930": {
+  "source": "qr",
+  "file": "234613.jpg"
+ },
+ "01004353060996429026": {
+  "source": "qr",
+  "file": "234626.jpg"
+ },
+ "01004353031006267033": {
+  "source": "qr",
+  "file": "234700.jpg"
+ },
+ "01004353071007087397": {
+  "source": "qr",
+  "file": "234709.jpg"
+ },
+ "01004353081007150248": {
+  "source": "qr",
+  "file": "234712.jpg"
+ },
+ "01004353041007736904": {
+  "source": "qr",
+  "file": "234732.jpg"
+ },
+ "01004353091013065479": {
+  "source": "qr",
+  "file": "234771.jpg"
+ },
+ "01004344080509766068": {
+  "source": "qr",
+  "file": "Byul_230843.jpg"
+ },
+ "01004345060571694416": {
+  "source": "qr",
+  "file": "FuckYou_231135.jpg"
+ },
+ "01004344020536000432": {
+  "source": "qr",
+  "file": "Judy_230983.jpg"
+ },
+ "01004343000460809070": {
+  "source": "qr",
+  "file": "KaungMyat2_231373.jpg"
+ },
+ "01004345010543094711": {
+  "source": "qr",
+  "file": "Kenn_231056.jpg"
+ },
+ "01004345000584443960": {
+  "source": "qr",
+  "file": "LilQ_231245.jpg"
+ },
+ "01004345080558288258": {
+  "source": "qr",
+  "file": "LinnLett_231094.jpg"
+ },
+ "01004344020532304832": {
+  "source": "qr",
+  "file": "MaungWi_230938.jpg"
+ },
+ "01004343090470221929": {
+  "source": "qr",
+  "file": "MinThant_230635.jpg"
+ },
+ "01004344070533741797": {
+  "source": "qr",
+  "file": "MoeYan_230962.jpg"
+ },
+ "01004343030460086833": {
+  "source": "qr",
+  "file": "MungLemTaang_230613.jpg"
+ },
+ "01004344060533256856": {
+  "source": "qr",
+  "file": "ShweSinEi_230956.jpg"
+ },
+ "01004344080531076908": {
+  "source": "qr",
+  "file": "ThaeKo_230927.jpg"
+ },
+ "01004344020514101232": {
+  "source": "qr",
+  "file": "Tt_230851.jpg"
+ },
+ "01004345000575189060": {
+  "source": "qr",
+  "file": "WThadar_231188.jpg"
+ },
+ "01004345000575951590": {
+  "source": "qr",
+  "file": "ZinLinHtike_231204.jpg"
+ },
+ "01004351020894699802": {
+  "source": "qr",
+  "file": "phoe_slip.jpg.jpg"
+ },
+ "3355462684": {
+  "source": "ocr",
+  "file": "231618.jpg",
+  "date": "25/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 5000
+ },
+ "3370868971": {
+  "source": "ocr",
+  "file": "231925.jpg",
+  "date": "25/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "3400024331": {
+  "source": "ocr",
+  "file": "232689.jpg",
+  "date": "27/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "01004348030717443713": {
+  "source": "log",
+  "file": "2026-11-27.md",
+  "date": "27/11/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 4000
+ },
+ "3418679180": {
+  "source": "ocr",
+  "file": "233105.jpg",
+  "date": "28/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 7000
+ },
+ "9668560403": {
+  "source": "ocr",
+  "file": "233105.jpg",
+  "date": "28/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 7000
+ },
+ "3425307832": {
+  "source": "ocr",
+  "file": "233162.jpg",
+  "date": "28/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 9000
+ },
+ "3826930800": {
+  "source": "ocr",
+  "file": "233226.jpg",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 7000
+ },
+ "3429503633": {
+  "source": "ocr",
+  "file": "233378.jpg",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "3440750239": {
+  "source": "ocr",
+  "file": "233493.jpg",
+  "recipient": "Than Zaw Oo"
+ },
+ "3452763912": {
+  "source": "ocr",
+  "file": "233700.jpg",
+  "date": "30/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "01004351050856845625": {
+  "source": "ocr",
+  "file": "233739.jpg",
+  "date": "30/11/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 4000
+ },
+ "01004351010870295211": {
+  "source": "log",
+  "file": "2026-11-30.md",
+  "date": "30/11/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 4000
+ },
+ "3461926277": {
+  "source": "ocr",
+  "file": "233846.jpg",
+  "date": "30/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "3461993500": {
+  "source": "ocr",
+  "file": "233850.jpg",
+  "date": "30/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "3471140640": {
+  "source": "ocr",
+  "file": "234036.jpg",
+  "date": "20/11/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "01004353030987128173": {
+  "source": "ocr",
+  "file": "234564.jpg",
+  "date": "02/12/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 4000
+ },
+ "3508977320": {
+  "source": "ocr",
+  "file": "234736.jpg",
+  "date": "02/12/2026",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 90000
+ },
+ "3306990857": {
+  "source": "ocr",
+  "file": "AY_230946.jpg",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "01004318091117272279": {
+  "source": "ocr",
+  "file": "AungKoLatt_222997.jpg",
+  "date": "28/10/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 4000
+ },
+ "3303450785": {
+  "source": "ocr",
+  "file": "AungMoe_230841.jpg",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 10000
+ },
+ "01004342030431900273": {
+  "source": "ocr",
+  "file": "JohnHtike_230813.jpg",
+  "date": "21/11/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 4000
+ },
+ "01004345020545766662": {
+  "source": "ocr",
+  "file": "KaungLay_231062.jpg",
+  "date": "24/11/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 7000
+ },
+ "01004343010440276211": {
+  "source": "ocr",
+  "file": "SnowLay_230574.jpg",
+  "date": "22/11/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 10000
+ },
+ "3334719695": {
+  "source": "ocr",
+  "file": "Thant_230964.jpg",
+  "recipient": "Than Zaw Oo",
+  "amount_ks": 4000
+ },
+ "01004327031631275503": {
+  "source": "log",
+  "file": "2026-11-26.md",
+  "date": "06/11/2026",
+  "recipient": "U Aung Hein Soe",
+  "amount_ks": 4000
+ },
+ "01004347010658227831": {
+  "source": "log",
+  "file": "2026-11-26.md"
+ },
+ "01004342030388564043": {
+  "source": "log",
+  "file": "2026-11-27.md"
+ },
+ "01004348040736877514": {
+  "source": "log",
+  "file": "2026-11-27.md"
+ },
+ "01004352080940657468": {
+  "source": "log",
+  "file": "2026-12-01.md"
+ },
+ "01004352090952025939": {
+  "source": "log",
+  "file": "2026-12-01.md"
+ }
+}

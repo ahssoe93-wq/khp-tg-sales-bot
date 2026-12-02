@@ -1,0 +1,17 @@
+[Unit]
+Description=KHP Telegram sales bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/khp-sales-bot
+ExecStart=/opt/khp-sales-bot/venv/bin/python bot.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/khp-sales-bot/data/bot.log
+StandardError=append:/opt/khp-sales-bot/data/bot.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+# Pinned for Ubuntu 20.04 (Python 3.8) on the Panel VPS.
+# python-telegram-bot 21.x is the last line supporting Python 3.8.
+# The [job-queue] extra is REQUIRED — without it, JobQueue is None
+# and the credit / health / expiry jobs silently never run.
+python-telegram-bot[job-queue]==21.6
+python-dotenv==1.0.1
+opencv-python-headless==4.8.1.78
+Pillow==10.4.0
+numpy==1.26.4

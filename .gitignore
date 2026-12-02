@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+data/state.json
+data/state.json.tmp
+data/used_txns.json.tmp
+data/bot.log*
+data/slips/
+venv/
