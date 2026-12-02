@@ -85,7 +85,8 @@ class TestClassifyDecide(unittest.TestCase):
         cust = {"name": "Test", "form": None}
         action, _r, _p = core.decide(cust, {"buy"}, None, None, None, {})
         self.assertEqual(action, "ask_months")
-        action, _r, _p = core.decide(cust, {"buy"}, 3, None, None, {})
+        action, _r, _p = core.decide(cust, {"buy"}, 3, None, None,
+                                     {"text_months": 3})
         self.assertEqual(action, "ask_server")
 
     def test_change_key_intent(self):
@@ -97,7 +98,8 @@ class TestClassifyDecide(unittest.TestCase):
     def test_slip_confident_with_server_issues(self):
         cust = {"name": "Test", "form": None}
         ocr = {"amount_ks": 10000, "confident": True}
-        action, _r, hint = core.decide(cust, {"slip"}, None, "JP", ocr, {})
+        action, _r, hint = core.decide(cust, {"slip"}, None, "JP", ocr,
+                                       {"text_server": "JP"})
         self.assertEqual(action, "issue")
         self.assertEqual(hint, (3, "JP"))
 
@@ -111,7 +113,9 @@ class TestClassifyDecide(unittest.TestCase):
 
     def test_credit_flow(self):
         cust = {"name": "Test", "form": None}
-        action, _r, hint = core.decide(cust, {"credit"}, 1, "SG", None, {})
+        action, _r, hint = core.decide(cust, {"credit"}, 1, "SG", None,
+                                       {"text_months": 1,
+                                        "text_server": "SG"})
         self.assertEqual(action, "issue_credit")
         self.assertEqual(hint, (1, "SG"))
 
@@ -259,8 +263,9 @@ class TestHowLongDecide(unittest.TestCase):
             cust, {"price"}, 2, "SG", None, {"awaiting_slip": True})
         self.assertEqual(action, "reply_only")
         self.assertIn("၄,၀၀၀", replies[0])
-        self.assertIn("ချက်ချင်း", replies[0])
-        self.assertNotIn("ဘယ်ကီးယူမလဲ", replies[0])
+        # v1.1.1: the price answer must NOT append a slip push.
+        self.assertNotIn("slip", replies[0])
+        self.assertNotIn("ချက်ချင်း", replies[0])
 
 
 class TestFlowDecide(unittest.TestCase):
@@ -281,7 +286,8 @@ class TestFlowDecide(unittest.TestCase):
     def test_paid_claim_without_slip_never_issues(self):
         cust = {"name": "Test", "form": None}
         action, replies, _p = core.decide(
-            cust, {"paid_claim"}, 2, "SG", None, {})
+            cust, {"paid_claim"}, 2, "SG", None,
+            {"text_server": "SG"})
         self.assertNotEqual(action, "issue")
         self.assertIn("slip ပုံ", replies[0])
 
@@ -293,11 +299,21 @@ class TestFlowDecide(unittest.TestCase):
         self.assertEqual(action, "issue")
         self.assertEqual(hint, (2, "SG"))
 
-    def test_buy_same_plan_while_awaiting_is_nudge_only(self):
+    def test_buy_same_plan_while_awaiting_reconfirms(self):
+        # v1.1.1: a buy intent while a slip is awaited must re-check
+        # the plan — a stored plan alone is never enough to demand a
+        # slip. No fresh piece -> ask months (re-confirm from scratch).
         cust = {"name": "Test", "form": None, "months": 2,
                 "server": "SG"}
         action, replies, _p = core.decide(
             cust, {"buy"}, 2, "SG", None, {"awaiting_slip": True})
+        self.assertEqual(action, "ask_months")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", replies[0])
+        # The same plan restated fresh in this message -> nudge only.
+        action, replies, _p = core.decide(
+            cust, {"buy"}, 2, "SG", None,
+            {"awaiting_slip": True, "text_months": 2,
+             "text_server": "SG"})
         self.assertEqual(action, "reply_only")
         self.assertEqual(replies, ["slip လေး ပို့ပေးနော် 🙏"])
 
@@ -314,6 +330,169 @@ class TestFlowDecide(unittest.TestCase):
             cust, {"multi_device"}, None, None, None, {})
         self.assertEqual(action, "reply_only")
         self.assertIn("ဖုန်း ၂ လုံး", replies[0])
+
+
+class TestBareDigits111(unittest.TestCase):
+    """v1.1.1: a bare digit IS the plan choice."""
+
+    def test_bare_latin_digits(self):
+        self.assertEqual(core.detect_months("3"), 3)
+        self.assertEqual(core.detect_months(" 2 "), 2)
+        self.assertEqual(core.detect_months("1"), 1)
+
+    def test_bare_myanmar_digits(self):
+        self.assertEqual(core.detect_months("၃"), 3)
+        self.assertEqual(core.detect_months("၂"), 2)
+        self.assertEqual(core.detect_months("၁"), 1)
+
+    def test_digit_with_other_words_is_not_months(self):
+        self.assertIsNone(core.detect_months("3 ယောက်"))
+        self.assertIsNone(core.detect_months("SG 3 ယောက်"))
+
+
+class TestFreshPlan111(unittest.TestCase):
+    """v1.1.1: a stored plan from an earlier flow is STALE — the bot
+    must never declare "N လ (SG) ယူမယ်နော်" from it. Only fresh
+    pieces (this message, expecting match, or a verified slip held)
+    count."""
+
+    def test_bare_server_with_stale_months_asks_months_only(self):
+        # The user's 03:59 case: months=2 left over from an earlier
+        # test session, customer only typed "SG".
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, 2, "SG", None,
+            {"text_server": "SG"})
+        self.assertEqual(action, "ask_months")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", replies[0])
+        self.assertNotIn("ဘယ်ဆာဗာလေး", replies[0])
+        self.assertNotIn("2 လ (SG)", replies[0])
+
+    def test_bare_months_with_stale_server_asks_server_only(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, 3, "JP", None,
+            {"text_months": 3})
+        self.assertEqual(action, "ask_server")
+        self.assertIn("SG", replies[0])
+        self.assertIn("ယူမလဲ", replies[0])
+        self.assertNotIn("ဘယ်နှစ်လယူမလဲ", replies[0])
+        self.assertNotIn("3 လ (JP)", replies[0])
+
+    def test_both_fresh_pieces_ask_slip_once(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, 3, "SG", None,
+            {"text_months": 3, "text_server": "SG"})
+        self.assertEqual(action, "ask_slip")
+        self.assertIn("3 လ (SG)", replies[0])
+
+    def test_both_stored_no_fresh_piece_never_declares_plan(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, 2, "SG", None, {})
+        self.assertNotEqual(action, "ask_slip")
+        self.assertNotIn("2 လ (SG)", " ".join(replies))
+
+    def test_nothing_known_asks_months_not_both_questions(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, None, None, None, {})
+        self.assertEqual(action, "ask_months")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", replies[0])
+        self.assertNotIn("ဘယ်ဆာဗာလေး ယူမလဲ၊ ဘယ်နှစ်လယူမလဲနော်",
+                         replies[0])
+
+    def test_buy_with_stale_months_asks_months(self):
+        # "ဝယ်မယ်" with months=2 left over must not declare "2 လ".
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"buy"}, 2, None, None, {})
+        self.assertEqual(action, "ask_months")
+        self.assertNotIn("2 လ ယူမယ်နော်", replies[0])
+
+    def test_expecting_match_still_completes_the_plan(self):
+        # Bot asked for the server, customer answered "SG" — the
+        # months stored from the just-asked question count.
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, 2, "SG", None,
+            {"expecting": "server", "text_server": "SG"})
+        self.assertEqual(action, "ask_slip")
+        self.assertIn("2 လ (SG)", replies[0])
+
+
+class TestAwaitingSlipAnswers111(unittest.TestCase):
+    """v1.1.1: while a slip is awaited the bot answers the actual
+    question — never the slip nudge, never a false checking claim."""
+
+    def test_servers_ask_lists_servers(self):
+        self.assertIn("servers_ask",
+                      core.classify("ဘာဆာဗာတွေရလဲ"))
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"servers_ask"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        for srv in ("SG", "JP", "TH"):
+            self.assertIn(srv, replies[0])
+        self.assertNotIn("slip", replies[0])
+
+    def test_how_are_you_gets_warm_reply(self):
+        self.assertIn("how_are_you", core.classify("နေကောင်းလား"))
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"how_are_you"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("နေကောင်း", replies[0])
+
+    def test_confused_gets_apology_not_plan(self):
+        self.assertIn("confused", core.classify("ဘာတွေလဲကွာ"))
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"confused"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("တောင်းပန်ပါတယ်", replies[0])
+        self.assertNotIn("ဘယ်နှစ်လယူမလဲ", replies[0])
+
+    def test_scammer_accusation_gets_human_answer(self):
+        self.assertIn("scammer_ask",
+                      core.classify("မင်းက လူလိမ်လား"))
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"scammer_ask"}, None, None, None,
+            {"awaiting_slip": True})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("မဟုတ်ပါဘူး", replies[0])
+        self.assertNotIn("slip လေး ပို့ပေးနော်", replies[0])
+
+    def test_complaint_without_checking_never_claims_checking(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"complaint"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("တောင်းပန်ပါတယ်", replies[0])
+        self.assertNotIn("စစ်ပေး", replies[0])
+
+    def test_complaint_while_checking_keeps_checking_line(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"complaint"}, None, None, None,
+            {"checking_slip": True})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("စစ်ပေးနေပါပြီဗျ", replies[0])
+
+    def test_how_long_without_state_never_claims_checking(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"how_long"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        self.assertNotIn("စစ်ပေး", replies[0])
+
+    def test_looks_like_question(self):
+        self.assertTrue(core.looks_like_question("ဘာတွေလဲကွာ"))
+        self.assertTrue(core.looks_like_question("SG လား"))
+        self.assertFalse(core.looks_like_question("ဟိုဟာ"))
+        self.assertFalse(core.looks_like_question("ဟုတ်ကဲ့"))
 
 
 class TestQrExpiry(unittest.TestCase):

@@ -563,6 +563,14 @@ def detect_months_latest(text):
 
 def detect_months(text):
     t = norm(text)
+    # A bare digit IS the plan choice: "3" / "၃" = 3 months (v1.1.1
+    # loop fix — a bare "3" used to return None, so the bot kept
+    # re-asking "ဘယ်နှစ်လယူမလဲ" forever). Only when the WHOLE
+    # message is the digit, so "3 ယောက်" etc. cannot false-fire.
+    if t in ("1", "2", "3"):
+        return int(t)
+    if t in ("၁", "၂", "၃"):
+        return {"၁": 1, "၂": 2, "၃": 3}[t]
     if (re.search(r"[၃3]\s*လ", t) or re.search("\u101e\u102f\u1036\u1038" r"\s*လ", t)
             or re.search(r"\b3\s*(months?|mo)\b", t, re.I)
             or re.search(r"\bthree\s+months?\b", t, re.I)):
@@ -607,6 +615,8 @@ def classify(text, has_photo=False):
         out.add("reseller")
     if has(t, "ဘယ်သူလဲ", "who are you", "နံမည်", "ဘယ်သူ"):
         out.add("whoami")
+    if has(t, "လူလိမ်", "လိမ်လား", "လိမ်နေလား", "လိမ်ညာ", "scam"):
+        out.add("scammer_ask")
     if has(t, "robot", "စက်ရုပ်", " ai", "ai လား", "aiလား"):
         out.add("ai_question")
     if has(t, "အောင်မြင်ပါစေ", "အောင်မြင်ပါ"):
@@ -677,6 +687,13 @@ def classify(text, has_photo=False):
     if has(t, "kpay", "wave", "ငွေလွှဲ", "ဘယ်လိုပေး", "how to pay",
            "payment", "slip"):
         out.add("pay_how")
+    if has(t, "ဆာဗာတွေ", "ဘာဆာဗာ", "ဆာဗာဘာလဲ", "ဆာဗာရှိလဲ"):
+        out.add("servers_ask")
+    if has(t, "နေကောင်း"):
+        out.add("how_are_you")
+    if has(t, "ဘာတွေလဲ", "ဘာလဲကွာ", "ဘာလဲ", "ဘာတုန်း",
+           "ဘာဖြစ်တာလဲ"):
+        out.add("confused")
     if has(t, "မင်္ဂလာပါ", "hello", "hi", "ဟိုင်း"):
         out.add("greeting")
     ack_words = ("hok", "ok", "okay", "yes", "yeah", "yep", "ဟုတ်",
@@ -689,6 +706,16 @@ def classify(text, has_photo=False):
     if lines and all(ln in ack_words for ln in lines):
         out.add("ack")
     return out or {"unknown"}
+
+
+def looks_like_question(text):
+    """Does the message ask a question (Burmese question words)?
+    Used while a slip is awaited: a real question gets an answer,
+    only acks / plain small talk get the slip nudge."""
+    t = norm(text)
+    return any(w in t for w in (
+        "ဘာ", "ဘယ်", "လား", "လဲ", "?", "ဘာလို့", "ဘာကြောင့်",
+        "ဘယ်လို", "ဘယ်သူ", "ဘယ်တုန်း", "ဘယ်နှစ်", "ဘယ်အချိန်"))
 
 
 # ---------------------------------------------------------------- replies
@@ -822,7 +849,30 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if slip_ocr and slip_ocr.get("amount_ks") in AMOUNT_TO_MONTHS:
         slip_amount_months = AMOUNT_TO_MONTHS[slip_ocr["amount_ks"]]
     has_slip = "slip" in intents
-    eff_months = months or slip_amount_months
+    # Freshness (v1.1.1): a stored months/server from an earlier,
+    # finished flow is STALE — the bot once declared
+    # "2 လ (SG) ယူမယ်နော်" from a months value left over from a
+    # previous test session when the customer had only typed "SG",
+    # and a stale awaiting_slip made it demand a slip for a plan the
+    # customer never confirmed in this flow. A stored piece counts
+    # only when a verified slip is held, or when the bot just asked
+    # for the OTHER piece and the customer answered it (expecting
+    # match). Everything below declares plans from the FRESH values
+    # only.
+    text_months = ctx.get("text_months")
+    text_server = ctx.get("text_server")
+    expecting = ctx.get("expecting")
+    if ctx.get("slip_verified"):
+        fresh_months = text_months or slip_amount_months or months
+        fresh_server = text_server or server
+    else:
+        fresh_months = text_months
+        fresh_server = text_server
+        if expecting == "server" and text_server and months:
+            fresh_months = months
+        if expecting == "months" and text_months and server:
+            fresh_server = server
+    eff_months = fresh_months or slip_amount_months
 
     if "refusal" in intents:
         return ("reply_only",
@@ -835,6 +885,16 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return "reply_only", ["ကျေးဇူးတင်ပါတယ်ဗျ 🙏"], None
     if "goodnight" in intents:
         return "reply_only", ["ကောင်းသောညလေးဖြစ်ပါစေ"], None
+    if "scammer_ask" in intents:
+        # An accusation needs a real human answer — deny calmly,
+        # reassure, offer help. Never the slip nudge (v1.1.1).
+        return ("reply_only",
+                ["မဟုတ်ပါဘူးဗျ 😊 ကျွန်တော်တို့က လူလိမ်မဟုတ်ပါဘူးနော် — "
+                 "KHP Outline VPN ကို နှစ်နဲ့ချီပြီး ရောင်းနေတာပါ၊ ဝယ်သူတွေ "
+                 "အများကြီး ရှိပါတယ်ဗျ 🙏\n\n"
+                 "စိတ်ပူတာကို နားလည်ပါတယ်နော် — ကီးလေး သုံးလို့ အဆင်မပြေတာ၊ "
+                 "ငွေနဲ့ ပတ်သက်ပြီး မေးချင်တာ ရှိရင် ပြောပေးပါဗျ၊ "
+                 "သေသေချာချာ ရှင်းပြပေးပါ့မယ်နော်။"], None)
     if "whoami" in intents:
         return ("reply_only",
                 ["ကျွန်တော် ထက်လင်းအောင်ပါဗျ၊ အရောင်း၀န်ထမ်းပါ 😊"], None)
@@ -887,8 +947,8 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                       f"{head}၊ အဆင်ပြေသွားပြီဆိုတော့ ဝမ်းသာပါတယ်ဗျ 😊 "
                       f"လိုအပ်တာ ရှိရင် အချိန်မရွေး ပြောပေးနော် 🙏")], None)
     if "swap_ask" in intents:
-        if server:
-            return "swap_issue", [], (eff_months, server)
+        if fresh_server:
+            return "swap_issue", [], (eff_months, fresh_server)
         return ("reply_only",
                 [f"{head}၊ ဘယ်ဆာဗာလေးနဲ့ လဲပေးရမလဲနော် — SG လား၊ "
                  f"JP လား၊ TH လား။"], None)
@@ -914,12 +974,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                       f"အဲဒါလုပ်ပြီးလည်း မရရင် screenshot လေး ပို့ပေးနော်၊ "
                       f"လိုအပ်ရင် ကီးအသစ်နဲ့ လဲပေးပါ့မယ်ဗျ။")], None)
     if "key_not_received" in intents:
+        # Never claim a slip is being checked here — this fires when
+        # NOTHING is being verified (v1.1.1).
         return ("reply_only",
                 [pick(f"{head}၊ စောင့်ခိုင်းမိလို့ တောင်းပန်ပါတယ်နော်။\n\n"
-                      f"ကီးလေး စစ်ပေးနေပါပြီဗျ၊ ခဏလေးစောင့်ပေးနော်။",
+                      f"ခဏလေးစောင့်ပေးနော် — ရတာနဲ့ ပို့ပေးပါ့မယ်နော်။",
                       f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏\n\n"
-                      f"ကီးလေး စစ်ပေးနေပါပြီဗျ၊ ခဏလေးပဲ စောင့်ပေးနော်၊ "
-                      f"ရတာနဲ့ ပို့ပေးပါ့မယ်နော်။")], None)
+                      f"ခဏလေးပဲ စောင့်ပေးနော်၊ ရတာနဲ့ ပို့ပေးပါ့မယ်နော်။")], None)
     if has_slip:
         if slip_ocr and not slip_ocr.get("confident"):
             # slip unreadable by OCR — queue for operator verification
@@ -932,22 +993,22 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                      f"ငွေပမာဏ ({slip_ocr.get('amount_ks')} ကျပ်) က "
                      f"plan နဲ့ မကိုက်လို့ ဘယ်နှစ်လယူမလဲ ပြောပေးပါဗျ။"],
                     None)
-        if not server:
+        if not fresh_server:
             return ("ask_server",
                     [f"{head}၊ ငွေလွှဲ {slip_ocr['amount_ks']:,} ကျပ် "
                      f"({slip_amount_months} လစာ) ရပြီဗျ ✅\n\n"
                      + pick("ဘယ်ဆာဗာ ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။", "ဘယ်ကီးလေး ယူမလဲနော် — SG၊ JP၊ TH။", "SG ကီးလား JP ကီးလား TH ကီးလား။ ဘယ်ကီးယူမလဲနော်။")
                      + "\n\nပြောပေးရင် ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏"],
                     None)
-        return "issue", [], (slip_amount_months, server)
+        return "issue", [], (slip_amount_months, fresh_server)
     if "paid_claim" in intents:
         # NEVER issue on a text claim alone: a key is issued only
         # against a VERIFIED slip photo (held in verified_slip, set by
         # on_photo). A bare "လွှဲပြီးပြီ" with a plan but no slip
         # photo gets asked for the photo instead.
-        if server and ctx.get("slip_verified"):
-            return "issue", [], (eff_months or 1, server)
-        if server:
+        if fresh_server and ctx.get("slip_verified"):
+            return "issue", [], (eff_months or 1, fresh_server)
+        if fresh_server:
             return ("reply_only",
                     [f"{head}၊ ငွေလွှဲပြီးပြီဆိုတာ သိပါပြီဗျ ✅\n\n"
                      f"slip ပုံ မရောက်သေးဘူးဗျ — ပုံလေး ထပ်ပို့ပေးပါလား 🙏"],
@@ -958,13 +1019,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if "credit" in intents:
         # Credit rule: key NOW, pay later. Issue on credit when server
         # + months are known; otherwise ask.
-        if server and eff_months:
-            return "issue_credit", [], (eff_months, server)
-        if server and not eff_months:
+        if fresh_server and eff_months:
+            return "issue_credit", [], (eff_months, fresh_server)
+        if fresh_server and not eff_months:
             return ("reply_only",
                     [f"{head}၊ အကြွေးရပါတယ်နော် 😊 ဘယ်နှစ်လယူမလဲနော် — "
                      f"၁ လ၊ ၂ လ၊ ၃ လ။"], None)
-        if eff_months and not server:
+        if eff_months and not fresh_server:
             return ("reply_only",
                     [f"{head}၊ အကြွေးရပါတယ်နော် 😊 {eff_months} လ ယူမယ်နော်။ "
                      f"SG လား၊ JP လား၊ TH လား။"], None)
@@ -973,32 +1034,40 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  f"ဘယ်နှစ်လယူမလဲနော် — SG / JP / TH၊ ၁ လ / ၂ လ / ၃ လ။"],
                 None)
     if "complaint" in intents:
+        # The "checking" apology fires ONLY while a slip photo is
+        # genuinely being verified (v1.1.1): swearing / frustration
+        # with nothing in flight gets a short apology + "what can I
+        # do for you" — never a false checking claim.
+        if ctx.get("checking_slip"):
+            return ("reply_only",
+                    [pick(f"{head}၊ စောင့်ခိုင်းမိလို့ တကယ်တောင်းပန်ပါတယ်နော် 🙏\n\n"
+                          f"ကီးလေး စစ်ပေးနေပါပြီဗျ၊ ခဏလေးစောင့်ပေးနော်။\n\n"
+                          f"အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်ဗျ။",
+                          f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 စောင့်နေရတာ အားနာပါတယ်နော်။\n\n"
+                          f"ကီးလေးကို စစ်ပေးနေပါပြီဗျ၊ ခဏလေးပဲ စောင့်ပေးနော်။\n\n"
+                          f"အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်နော်။")], None)
         return ("reply_only",
-                [pick(f"{head}၊ စောင့်ခိုင်းမိလို့ တကယ်တောင်းပန်ပါတယ်နော် 🙏\n\n"
-                      f"ကီးလေး စစ်ပေးနေပါပြီဗျ၊ ခဏလေးစောင့်ပေးနော်။\n\n"
-                      f"အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်ဗျ။",
-                      f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 စောင့်နေရတာ အားနာပါတယ်နော်။\n\n"
-                      f"ကီးလေးကို စစ်ပေးနေပါပြီဗျ၊ ခဏလေးပဲ စောင့်ပေးနော်။\n\n"
-                      f"အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်နော်။")], None)
+                [f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 စိတ်ဆိုးနေတာ နားလည်ပါတယ်နော် — "
+                 f"ဘာကူညီပေးရမလဲနော် 😊"], None)
     if "buy" in intents:
         # Same plan repeated while a slip is already awaited: never
         # re-send the full plan prompt — one short nudge only.
-        if ctx.get("awaiting_slip") and eff_months and server \
+        if ctx.get("awaiting_slip") and eff_months and fresh_server \
                 and eff_months == customer.get("months") \
-                and server == customer.get("server"):
+                and fresh_server == customer.get("server"):
             return ("reply_only", ["slip လေး ပို့ပေးနော် 🙏"], None)
         if not eff_months:
             return ("ask_months",
                     [f"{head} 😊\n{price_short()}\n\n"
                      + pick("ဘယ်နှစ်လယူမလဲနော်။", "ဘယ်နှစ်လယူမလဲ ပြောပေးပါဗျ။", "၁ လ၊ ၂ လ၊ ၃ လ — ဘယ်နှစ်လယူမလဲနော်။")],
                     None)
-        if not server:
+        if not fresh_server:
             return ("ask_server",
                     [f"{head}၊ {eff_months} လ ယူမယ်နော်။\n\n"
                      + pick("SG ကီးလား JP ကီးလား TH ကီးလား။ ဘယ်ကီးယူမလဲနော်။", "SG ကီးလား၊ JP ကီးလား၊ TH ကီးလား — ဘယ်ကီးလေး ယူမလဲနော်။", "ဘယ်ကီးလေး ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။")],
                     None)
         return ("ask_slip",
-                [f"{head}၊ {eff_months} လ ({server}) ယူမယ်နော်။\n\n"
+                [f"{head}၊ {eff_months} လ ({fresh_server}) ယူမယ်နော်။\n\n"
                  + pick("လွဲပြီးရင် slip လေး ပို့ပေးပါဗျ — slip ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏", "ငွေလွှဲပြီးရင် slip လေး ပို့ပေးနော် — slip လေး ရတာနဲ့ ကီးလေး ထုတ်ပေးပါ့မယ်ဗျ 🙏", "slip လေး ပို့ပေးပါဗျ — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်နော် 🙏")], None)
     if "trial" in intents:
         return ("reply_only",
@@ -1030,23 +1099,61 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                     None)
         return ("reply_only",
                 [pick(f"{head}၊ စောင့်ခိုင်းမိလို့ တောင်းပန်ပါတယ်နော် 🙏\n\n"
-                      f"ကီးလေး စစ်ပေးနေပါပြီဗျ၊ ခဏလေးစောင့်ပေးနော်။",
+                      f"ခဏလေးစောင့်ပေးနော် — ဘာကူညီပေးရမလဲနော် 😊",
                       f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 စောင့်နေရတာ အားနာပါတယ်နော်။\n\n"
                       f"ခဏလေးပဲ စောင့်ပေးနော်၊ အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်ဗျ။")],
                 None)
+    if "servers_ask" in intents:
+        return ("reply_only",
+                [f"{head}၊ ဆာဗာ ၃ ခု ရှိပါတယ်ဗျ 😊\n\n"
+                 f"🇸🇬 SG — လိုင်းအကောင်းဆုံး၊ အများစုသုံးတာ\n"
+                 f"🇯🇵 JP — လိုင်းကောင်းတယ်\n"
+                 f"🇹🇭 TH — လိုင်းကောင်းတယ်\n\n"
+                 f"ဘယ်ဆာဗာ ယူမလဲနော်။"], None)
+    if "how_are_you" in intents:
+        return ("reply_only",
+                ["နေကောင်းပါတယ်ဗျ 😊 မေးပေးတာ ကျေးဇူးတင်ပါတယ်နော် 🙏"],
+                None)
+    if "confused" in intents:
+        return ("reply_only",
+                ["တောင်းပန်ပါတယ်ဗျ 🙏 ရှင်းပြတာ မရှင်းဘူးဆိုရင် "
+                 "ခွင့်လွှတ်ပါဗျ — ဘာကူညီပေးရမလဲနော် 😊"], None)
     if "price" in intents:
         # A plan already in progress: answer prices in one short line
         # and KEEP the plan — never reset the flow with a fresh
-        # server question.
+        # server question, and never append a slip push (v1.1.1):
+        # the price answer is just the prices.
         if ctx.get("awaiting_slip") or ctx.get("checking_slip"):
             return ("reply_only",
-                    [f"{head} 😊\n{price_short()}\n\n"
-                     f"slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏"],
-                    None)
+                    [f"{head} 😊\n{price_short()}"], None)
         return ("reply_only",
                 [f"{head} 😊\n{price_short()}\n\n"
                  + pick("SG ကီးလား JP ကီးလား TH ကီးလား။ ဘယ်ကီးယူမလဲနော်။", "SG ကီးလား၊ JP ကီးလား၊ TH ကီးလား — ဘယ်ကီးလေး ယူမလဲနော်။", "ဘယ်ကီးလေး ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။")],
                 None)
+    # Bare plan answers — answer from WHAT IS MISSING, not from the
+    # expecting flag (v1.1.1 loop fix): the old final fallback re-asked
+    # BOTH questions without ever setting expecting, so a bare "SG"
+    # or "3" looped forever. Only FRESH pieces count (see above): a
+    # stored plan from an earlier flow never declares a plan here.
+    if intents in ({"unknown"}, {"ack"}):
+        if fresh_months and not fresh_server:
+            return ("ask_server",
+                    [f"{head}၊ {fresh_months} လ ယူမယ်နော်။\n\n"
+                     + pick("SG ကီးလား JP ကီးလား TH ကီးလား။ ဘယ်ကီးယူမလဲနော်။", "SG ကီးလား၊ JP ကီးလား၊ TH ကီးလား — ဘယ်ကီးလေး ယူမလဲနော်။", "ဘယ်ကီးလေး ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။")],
+                    None)
+        if fresh_server and not fresh_months:
+            return ("ask_months",
+                    [f"{head}၊ {fresh_server} ယူမယ်နော် 😊\n{price_short()}\n\n"
+                     + pick("ဘယ်နှစ်လယူမလဲနော်။", "ဘယ်နှစ်လယူမလဲ ပြောပေးပါဗျ။", "၁ လ၊ ၂ လ၊ ၃ လ — ဘယ်နှစ်လယူမလဲနော်။")],
+                    None)
+        if fresh_months and fresh_server \
+                and (text_months or text_server):
+            return ("ask_slip",
+                    [f"{head}၊ {fresh_months} လ ({fresh_server}) ယူမယ်နော်။\n\n"
+                     + pick("ငွေလွှဲပြီးရင် slip လေး ပို့ပေးပါဗျ — slip ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏",
+                            "လွှဲပြီးပြီဆိုရင် slip လေး ပို့ပေးနော် — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏",
+                            "slip လေး ပို့ပေးပါဗျ — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်နော် 🙏")],
+                    None)
     if "ack" in intents:
         return ("reply_only",
                 [pick(f"{head}၊ ဟုတ်ကဲ့ဗျ 😊", f"{head}၊ ဟုတ်ကဲ့ပါ 😊", f"{head}၊ ရပါတယ်ဗျ 😊")], None)
@@ -1067,35 +1174,22 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                 [pick(f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 တစ်ခုခု လိုအပ်ရင် ပြောပေးပါနော်။",
                       f"{head}၊ ဟုတ်ကဲ့ပါ 😊 လိုအပ်တာ ရှိရင် ပြောပေးနော်။",
                       f"{head}၊ ရပါတယ်ဗျ 😊 တစ်ခုခု လိုရင် ပြောပေးပါနော်။")], None)
-    # Bare plan answer to our ask_months / ask_server question — ONLY
-    # when THIS message supplies the missing piece (ctx text_months /
-    # text_server) while we are expecting that answer. Stored months /
-    # server alone must NEVER re-trigger the plan prompt (live-test
-    # bug 2026-12-03: the prompt repeated 4x on later texts).
-    if intents == {"unknown"} and ctx.get("expecting") == "months" \
-            and months and not server:
-        return ("ask_server",
-                [f"{head}၊ {months} လ ယူမယ်နော်။\n\n"
-                 + pick("SG ကီးလား JP ကီးလား TH ကီးလား။ ဘယ်ကီးယူမလဲနော်။", "SG ကီးလား၊ JP ကီးလား၊ TH ကီးလား — ဘယ်ကီးလေး ယူမလဲနော်။", "ဘယ်ကီးလေး ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။")],
+    # Final fallback (v1.1.1): NEVER re-ask "which server, how many
+    # months" — that question set no expecting and looped forever.
+    # A plan that is complete but has no fresh piece in this message
+    # (e.g. after a refusal) gets one neutral line, never a
+    # re-declared plan. Otherwise ask MONTHS first (with prices), so
+    # the handler sets expecting="months" and the answer is
+    # recognised.
+    if fresh_months and fresh_server:
+        return ("reply_only",
+                [f"{head}၊ " + pick("ဟုတ်ကဲ့ဗျ 😊 ဘာကူညီပေးရမလဲနော်။",
+                                     "ဟုတ်ကဲ့ဗျ၊ ပြောပြပေးပါဗျ — ကူညီပေးပါ့မယ်နော် 😊")],
                 None)
-    if intents == {"unknown"} and ctx.get("expecting") == "server" \
-            and server and not months:
-        return ("ask_months",
-                [f"{head} 😊\n{price_short()}\n\n"
-                 + pick("ဘယ်နှစ်လယူမလဲနော်။", "ဘယ်နှစ်လယူမလဲ ပြောပေးပါဗျ။", "၁ လ၊ ၂ လ၊ ၃ လ — ဘယ်နှစ်လယူမလဲနော်။")],
-                None)
-    if intents == {"unknown"} and ctx.get("expecting") in ("server", "months") \
-            and months and server \
-            and (ctx.get("text_months") or ctx.get("text_server")):
-        return ("ask_slip",
-                [f"{head}၊ {months} လ ({server}) ယူမယ်နော်။\n\n"
-                 + pick("ငွေလွှဲပြီးရင် slip လေး ပို့ပေးပါဗျ — slip ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏",
-                        "လွှဲပြီးပြီဆိုရင် slip လေး ပို့ပေးနော် — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏",
-                        "slip လေး ပို့ပေးပါဗျ — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်နော် 🙏")],
-                None)
-    return ("reply_only",
-            [f"{head}၊ " + pick("ဟုတ်ကဲ့ဗျ၊ ပြောပြပေးပါဗျ — ကူညီပေးပါ့မယ်နော် 😊", "ဟုတ်ကဲ့ဗျ 😊 ဘာကူညီပေးရမလဲနော်။", "ဟုတ်ကဲ့ဗျ၊ ရပါတယ်နော် 😊")
-             + "\n\nဘယ်ဆာဗာလေး ယူမလဲ၊ ဘယ်နှစ်လယူမလဲနော်။"], None)
+    return ("ask_months",
+            [f"{head} 😊\n{price_short()}\n\n"
+             + pick("ဘယ်နှစ်လယူမလဲနော်။", "ဘယ်နှစ်လယူမလဲ ပြောပေးပါဗျ။", "၁ လ၊ ၂ လ၊ ၃ လ — ဘယ်နှစ်လယူမလဲနော်။")],
+            None)
 
 
 def plan_key(customer, months, server):

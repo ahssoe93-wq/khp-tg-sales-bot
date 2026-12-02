@@ -359,5 +359,203 @@ class TestDigestJob(FlowTestCase):
         self.assertEqual(self.bot.sent, [])
 
 
+class TestLoopFix111(FlowTestCase):
+    """v1.1.1 — the user's 03:59 screenshot: after the v1.1 update the
+    bot still looped, asking "ဘယ်ဆာဗာလေး ယူမလဲ၊ ဘယ်နှစ်လယူမလဲနော်"
+    on "SG", then again on "3", then again on "SG". Root causes: a
+    bare "3" was not detected as months, and the final fallback
+    re-asked BOTH questions without ever setting expecting. Second
+    part: months=2 was STALE from an earlier test session, so the bot
+    declared "2 လ (SG) ယူမယ်နော်" when he had only sent "SG"."""
+
+    def _fresh_ocr(self, amount=10000):
+        return {"amount_ks": amount, "date": "03/12/2026",
+                "recipient": "U Aung Hein Soe", "raw_text": "",
+                "confident": True, "qr_text": None,
+                "qr_check": "none", "qr_date": None,
+                "qr_date_mismatch": False, "qr_expired": False}
+
+    def _no_both_question(self):
+        full = " ".join(t for _c, t, _k in self.bot.sent)
+        self.assertNotIn("ဘယ်ဆာဗာလေး ယူမလဲ၊ ဘယ်နှစ်လယူမလဲနော်",
+                         full)
+
+    def test_user_screenshot_replay(self):
+        # /start -> "SG" -> months ONLY -> "3" -> slip prompt ONCE
+        # -> slip photo -> key issued. The loop never re-appears.
+        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
+        self._text("SG")
+        self.assertNotIn("ဘယ်ဆာဗာလေး",
+                         " ".join(t for _c, t, _k in self.bot.sent))
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
+        self.assertIs(self.bot.sent[-1][2].get("reply_markup"),
+                      handlers.MONTHS_KB)
+        self.assertEqual(self._customer().get("expecting"), "months")
+        self.assertNotIn("2 လ (SG)",
+                         " ".join(t for _c, t, _k in self.bot.sent))
+        self._text("3")
+        self.assertIn("3 လ (SG) ယူမယ်နော်", self.bot.sent[-1][1])
+        self.assertEqual(self._plan_prompt_count(), 1)
+        self.assertTrue(self._customer().get("awaiting_slip"))
+        with mock.patch.object(handlers.panels, "issue_key",
+                               return_value=(True, FAKE_LINK, None)):
+            with mock.patch.object(handlers, "ocr_slip",
+                                   return_value=self._fresh_ocr()):
+                self._photo(SLIP)
+        self.assertEqual(len(self.st["issued_keys"]), 1)
+        self.assertEqual(self.st["issued_keys"][0]["server"], "SG")
+        self.assertEqual(self.st["issued_keys"][0]["months"], 3)
+        self.assertTrue(self.bot.pinned)
+        self._no_both_question()
+        # Flow flags AND the stored plan are cleared after the issue.
+        self.assertNotIn("months", self._customer())
+        self.assertNotIn("server", self._customer())
+        self._text("ကျေးဇူးပါ")
+        self.assertNotIn("slip လေး", self.bot.sent[-1][1])
+
+    def test_start_clears_stale_plan(self):
+        # A plan left over from an earlier flow is gone after /start:
+        # "JP" must ask months, never declare the old "2 လ (JP)".
+        cust = handlers._customer(self.st, self.user)
+        cust["months"] = 2
+        cust["server"] = "SG"
+        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
+        self.assertNotIn("months", self._customer())
+        self.assertNotIn("server", self._customer())
+        self._text("JP")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
+        self.assertNotIn("2 လ (JP)",
+                         " ".join(t for _c, t, _k in self.bot.sent))
+        self._no_both_question()
+
+    def test_bare_myanmar_digit_months(self):
+        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
+        self._text("JP")
+        self._text("၃")
+        self.assertIn("3 လ (JP) ယူမယ်နော်", self.bot.sent[-1][1])
+        self.assertEqual(self._plan_prompt_count(), 1)
+
+    def test_server_then_months_text(self):
+        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
+        self._text("TH")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
+        self._text("2 လ")
+        self.assertIn("2 လ (TH) ယူမယ်နော်", self.bot.sent[-1][1])
+        self.assertEqual(self._plan_prompt_count(), 1)
+
+    def test_server_button_without_months_asks_months(self):
+        # Tapping a server button with no months chosen in this flow
+        # must ask months — never silently default to 1 month.
+        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
+        q = self._callback("buy:s:SG")
+        self.assertEqual(len(q.edited), 1)
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", q.edited[0][0])
+        self.assertNotIn("ယူမယ်နော်", q.edited[0][0])
+        self.assertIs(q.edited[0][1].get("reply_markup"),
+                      handlers.MONTHS_KB)
+        self.assertEqual(self._customer().get("expecting"), "months")
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_held_slip_server_button_issues(self, _mock_issue):
+        # Slip first (2 months, 7,000 Ks) -> held, server asked ->
+        # tapping JP issues at once, no second slip request.
+        with mock.patch.object(handlers, "ocr_slip",
+                               return_value=self._fresh_ocr(7000)):
+            self._photo(SLIP)
+        self.assertIn("verified_slip", self._customer())
+        self._callback("buy:s:JP")
+        self.assertEqual(len(self.st["issued_keys"]), 1)
+        self.assertEqual(self.st["issued_keys"][0]["server"], "JP")
+        self.assertEqual(self.st["issued_keys"][0]["months"], 2)
+        self.assertNotIn("2 လ (JP) ယူမယ်နော်",
+                         " ".join(t for _c, t, _k in self.bot.sent))
+
+    def test_small_talk_with_held_slip_never_issues(self):
+        # Slip held + a STALE server in state + small talk must NOT
+        # issue a key on the stale server.
+        with mock.patch.object(handlers, "ocr_slip",
+                               return_value=self._fresh_ocr(7000)):
+            self._photo(SLIP)
+        self.assertIn("verified_slip", self._customer())
+        self._customer()["server"] = "SG"  # stale, from an old flow
+        self._text("ကြာလိုက်တာ")
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertFalse(any("<pre>" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertIn("ချက်ချင်း", self.bot.sent[-1][1])
+
+
+class TestAwaitingSlipAnswersFlow111(FlowTestCase):
+    """v1.1.1 — the user's 04:07-04:08 + 04:13 screenshots: the bot
+    was stuck in awaiting_slip (stale, from the earlier test
+    session) and answered EVERYTHING with "slip လေး ပို့ပေးနော် 🙏"
+    — even questions and accusations — and claimed a slip was being
+    checked when nothing was in flight."""
+
+    def _stale_awaiting(self):
+        cust = handlers._customer(self.st, self.user)
+        cust["months"] = 2
+        cust["server"] = "SG"
+        cust["awaiting_slip"] = True
+
+    def test_stale_awaiting_slip_conversation(self):
+        self._stale_awaiting()
+        self._text("ကီးဝယ်ချင်လို့")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
+        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
+        self._text("ဘယ်လောက်လဲ")
+        self.assertIn("၄,၀၀၀", self.bot.sent[-1][1])
+        self.assertNotIn("slip", self.bot.sent[-1][1])
+        self._text("ဘာဆာဗာတွေရလဲ")
+        last = self.bot.sent[-1][1]
+        for srv in ("SG", "JP", "TH"):
+            self.assertIn(srv, last)
+        self.assertNotIn("slip", last)
+        self._text("SG လား")
+        recent = " ".join(t for _c, t, _k in self.bot.sent[-2:])
+        self.assertIn("SG ယူမယ်နော်", recent)
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", recent)
+        self._text("နေကောင်းလား")
+        self.assertIn("နေကောင်း", self.bot.sent[-1][1])
+        self.assertNotIn("slip", self.bot.sent[-1][1])
+        self._text("ဘာတွေလဲကွာ")
+        self.assertIn("တောင်းပန်ပါတယ်", self.bot.sent[-1][1])
+        self.assertNotIn("slip", self.bot.sent[-1][1])
+        self._text("ဟုတ်ကဲ့")
+        self.assertEqual(self.bot.sent[-1][1], "slip လေး ပို့ပေးနော် 🙏")
+
+    def test_scammer_and_swearing_replies(self):
+        self._stale_awaiting()
+        self._text("မင်းက လူလိမ်လား")
+        self.assertIn("မဟုတ်ပါဘူး", self.bot.sent[-1][1])
+        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
+        self._text("လီး slip လား")
+        self.assertIn("တောင်းပန်ပါတယ်", self.bot.sent[-1][1])
+        self.assertNotIn("စစ်ပေး", self.bot.sent[-1][1])
+        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
+
+    def test_troubleshooting_photo_is_not_a_slip(self):
+        # Bot asks for an app screenshot -> the photo IS that
+        # screenshot: acknowledge + keep troubleshooting (offer the
+        # swap), never ask for a payment slip.
+        self._text("ချိတ်မရဘူး")
+        self.assertIn("screenshot", self.bot.sent[-1][1])
+        self.assertTrue(self._customer().get("troubleshooting"))
+        app_shot = {"amount_ks": None, "date": None, "recipient": None,
+                    "raw_text": "Outline VPN Connected 452 MB",
+                    "confident": False, "qr_text": None,
+                    "qr_check": "none", "qr_date": None,
+                    "qr_date_mismatch": False, "qr_expired": False}
+        with mock.patch.object(handlers, "ocr_slip",
+                               return_value=app_shot):
+            self._photo(SLIP)
+        last = self.bot.sent[-1][1]
+        self.assertIn("screenshot လေး ရပါပြီဗျ", last)
+        self.assertIn("/change", last)
+        self.assertNotIn("slip", last)
+        self.assertEqual(len(self.st["pending_slips"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

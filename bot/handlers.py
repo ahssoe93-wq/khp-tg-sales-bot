@@ -29,9 +29,9 @@ from .sales_core import (MM, classify, classify_photo, clean_tag_name,
                          count_escalations_today, decide, detect_months,
                          detect_server, fmt_date_mm,
                          fmt_time_mm, log_escalation, log_unknown_phrase,
-                         myanmar_digits, now_mm, ocr_slip,
-                         plan_key, read_new_unknowns, record_used_txn,
-                         slip_txns, swap_thank_you,
+                         looks_like_question, myanmar_digits, now_mm,
+                         ocr_slip, plan_key, read_new_unknowns,
+                         record_used_txn, slip_txns, swap_thank_you,
                          thank_you, credit_thank_you, server_down_message,
                          server_fixed_message, used_txns)
 
@@ -177,9 +177,12 @@ async def _issue_flow(update, context, st, user, customer, months, server,
     except Exception:
         pass
     # Key issued — the buy flow is over; clear the flow flags so no
-    # later text re-triggers the plan prompt (v1.1 loop fix).
+    # later text re-triggers the plan prompt (v1.1 loop fix), and the
+    # stored plan too (v1.1.1: a leftover plan must never declare
+    # itself in a later flow).
     for k in ("awaiting_slip", "checking_slip", "verified_slip",
-              "expecting", "pending_qr_tid"):
+              "expecting", "pending_qr_tid", "months", "server",
+              "troubleshooting"):
         customer.pop(k, None)
     if is_credit:
         await _send(update, context, credit_thank_you(
@@ -389,6 +392,7 @@ async def _do_change(update, context, st, user, customer, target_server):
             k["server"] = target_server
             k["swapped_ms"] = now_ms
     customer.pop("change", None)
+    customer.pop("troubleshooting", None)
     state_mod.save(st)
     log.info("swapped %s %s -> %s for user %s", tag, key["server"],
              target_server, user.id)
@@ -430,6 +434,10 @@ async def cmd_start(update, context):
     st = context.bot_data["state"]
     user = update.effective_user
     customer = _customer(st, user)
+    # A fresh /start means a fresh plan (v1.1.1): clear any months /
+    # server left over from an earlier flow, so a bare "SG" after
+    # /start can never declare a stale "N လ (SG)".
+    _clear_flow(st, user.id)
     state_mod.save(st)
     # Trial links ride in <pre> blocks (HTML) so Telegram shows a
     # one-tap copy button per key — tapping an ss:// link does NOT
@@ -442,11 +450,14 @@ async def cmd_start(update, context):
 
 def _clear_flow(st, user_id):
     """Clear one customer's buy-flow flags (issue done, or the owner
-    resolved the escalation with /ok or /no)."""
+    resolved the escalation with /ok or /no). The stored plan
+    (months/server) is cleared too (v1.1.1): a plan left over from an
+    earlier, finished flow must never declare itself in a later one."""
     rec = st.get("customers", {}).get(str(user_id))
     if rec:
         for k in ("awaiting_slip", "checking_slip", "verified_slip",
-                  "expecting", "pending_qr_tid"):
+                  "expecting", "pending_qr_tid", "months", "server",
+                  "troubleshooting"):
             rec.pop(k, None)
 
 
@@ -743,7 +754,37 @@ async def on_callback(update, context):
     elif data.startswith("buy:s:"):
         server = data.split(":")[2]
         customer["server"] = server
-        months = customer.get("months") or 1
+        # A verified slip is held (slip-first flow): the server tap
+        # completes the plan — issue at once from the slip amount,
+        # never ask for the slip again.
+        held = customer.get("verified_slip")
+        if held:
+            ocr = held.get("ocr") or {}
+            m = held.get("months") or (
+                AMOUNT_TO_MONTHS.get(ocr.get("amount_ks"))
+                if ocr.get("amount_ks") in AMOUNT_TO_MONTHS else None)
+            if m:
+                customer.pop("verified_slip")
+                customer.pop("awaiting_slip", None)
+                customer.pop("checking_slip", None)
+                customer.pop("expecting", None)
+                state_mod.save(st)
+                await query.edit_message_text(
+                    "ခဏလေးစောင့်ပေးနော်၊ ကီးလေး ထုတ်ပေးနေပါပြီဗျ။")
+                await _issue_flow(update, context, st, user, customer,
+                                  m, server, slip_ocr=ocr)
+                return
+        months = customer.get("months")
+        if not months or customer.get("expecting") != "server":
+            # No months chosen in THIS flow (stale or none) — never
+            # guess a plan (the old code defaulted to 1 month): ask
+            # months only.
+            customer["expecting"] = "months"
+            state_mod.save(st)
+            await query.edit_message_text(
+                "ဘယ်နှစ်လယူမလဲနော် — ရွေးပေးပါဗျ 👇",
+                reply_markup=MONTHS_KB)
+            return
         # Plan chosen — the ask_slip prompt goes out now, so the
         # customer is awaiting a slip (v1.1 flow state).
         customer["awaiting_slip"] = True
@@ -815,6 +856,14 @@ async def on_text(update, context):
     await _react(message)
     # Refusal: cancel unpaid credit keys (delete + no reminders).
     intents = classify(text)
+    # Troubleshooting mode (v1.1.1): "key not working" means the bot
+    # is about to ask for an app screenshot — a later photo is the
+    # app screenshot, never a payment slip. Cleared when it works,
+    # when a new purchase starts, or when the flow ends.
+    if "not_working" in intents:
+        customer["troubleshooting"] = True
+    if "works_ok" in intents or "buy" in intents:
+        customer.pop("troubleshooting", None)
     if "refusal" in intents:
         await _handle_refusal(update, context, st, user, customer)
         await _send(update, context,
@@ -839,8 +888,10 @@ async def on_text(update, context):
     # A verified slip is held and the server is now known -> issue at
     # once (the Hisoka case: slip first, server named later). This
     # comes BEFORE the awaiting_slip block: a "JP" answer to our
-    # server question is an answer, not small talk.
-    if customer.get("verified_slip") and server:
+    # server question is an answer, not small talk. The server must
+    # be named in THIS message (v1.1.1): a stale stored server plus
+    # small talk must never issue a key on its own.
+    if customer.get("verified_slip") and server and text_server:
         held = customer["verified_slip"]
         ocr = held.get("ocr") or {}
         m = months or (AMOUNT_TO_MONTHS.get(ocr.get("amount_ks"))
@@ -879,13 +930,30 @@ async def on_text(update, context):
                         "slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏")
             state_mod.save(st)
             return
-        if intents == {"unknown"} or "ack" in intents \
-                or "greeting" in intents:
-            await _send(update, context, "slip လေး ပို့ပေးနော် 🙏")
-            state_mod.save(st)
-            return
-        # price / a changed plan fall through to decide() — its buy
-        # guard and price guard keep the plan instead of re-asking.
+        # Classify FIRST and answer the customer's actual question
+        # (v1.1.1): the old block nudged EVERYTHING with "slip လေး
+        # ပို့ပေးနော် 🙏" — even questions and accusations. The nudge
+        # is ONLY for acks and plain small talk with no question
+        # content. A plan answer ("SG" / "3"), a price / server /
+        # greeting / who-are-you / scammer question, or a buy /
+        # trial / change intent falls through to decide() — the plan
+        # is kept.
+        if not (text_months or text_server):
+            if "ack" in intents:
+                await _send(update, context, "slip လေး ပို့ပေးနော် 🙏")
+                state_mod.save(st)
+                return
+            if intents == {"unknown"}:
+                if looks_like_question(text):
+                    await _send(
+                        update, context,
+                        "တောင်းပန်ပါတယ်ဗျ 🙏 ရှင်းပြတာ မရှင်းဘူးဆိုရင် "
+                        "ခွင့်လွှတ်ပါဗျ — ဘာကူညီပေးရမလဲနော် 😊")
+                    state_mod.save(st)
+                    return
+                await _send(update, context, "slip လေး ပို့ပေးနော် 🙏")
+                state_mod.save(st)
+                return
     ctx = {"has_key": _has_key(st, user.id),
            "trial_key": "trial" in intents or "TEST" in text.upper(),
            "awaiting_slip": bool(customer.get("awaiting_slip")),
@@ -938,8 +1006,10 @@ async def on_text(update, context):
     elif action == "ask_months":
         customer["expecting"] = "months"
     # Learning log (v1.1): an unhandled message is teaching material
-    # for the daily job — anonymized text only, crash-proof.
-    if intents == {"unknown"} and action != "ask_slip":
+    # for the daily job — anonymized text only, crash-proof. A bare
+    # plan answer ("SG" / "3") is not unknown — it advanced the flow.
+    if intents == {"unknown"} and action != "ask_slip" \
+            and not (text_months or text_server):
         log_unknown_phrase(text, os.path.dirname(state_mod.STATE_PATH))
     state_mod.save(st)
 
@@ -986,6 +1056,22 @@ async def on_photo(update, context):
         return
     ocr = await asyncio.to_thread(ocr_slip, path)
     kind = classify_photo(ocr)
+    if kind != "slip" and not ocr.get("qr_text") \
+            and customer.get("troubleshooting"):
+        # The bot asked for an app screenshot while troubleshooting —
+        # this photo IS that screenshot, never a payment slip
+        # (v1.1.1). Acknowledge it and keep troubleshooting (or offer
+        # the swap) — never ask for a slip here.
+        customer["checking_slip"] = False
+        await _send(update, context,
+                    "screenshot လေး ရပါပြီဗျ 😊 ကျေးဇူးတင်ပါတယ်နော် 🙏\n\n"
+                    "app ထဲမှာ ကီးလေး ချိတ်ထားတာ မြင်ရလားဗျ — "
+                    "စိမ်းနေလား၊ နီနေလား။ ချိတ်ပြီး သုံးလို့ ရလား၊ "
+                    "နှေးနေတာလားဆိုတာလေး ပြောပေးပါနော်။\n\n"
+                    "အဆင်မပြေသေးရင် /change လို့ ရိုက်ပြီး ကီးအသစ်နဲ့ "
+                    "လဲပေးပါ့မယ်ဗျ 🙏")
+        state_mod.save(st)
+        return
     # A photo arrived: verification is now in progress. Texts that
     # arrive while this is set get the one-line checking reply.
     customer["checking_slip"] = True
@@ -1092,7 +1178,13 @@ async def on_photo(update, context):
     months = months or (AMOUNT_TO_MONTHS.get(ocr.get("amount_ks"))
                         if ocr.get("amount_ks") in AMOUNT_TO_MONTHS
                         else None)
-    ctx = {"has_key": _has_key(st, user.id), "trial_key": False}
+    ctx = {"has_key": _has_key(st, user.id), "trial_key": False,
+           # Caption pieces count as fresh (v1.1.1): a slip captioned
+           # "JP 3 လ" names its own plan. The slip itself is verified,
+           # so stored months/server may complete it (slip_verified).
+           "text_months": detect_months(caption),
+           "text_server": detect_server(caption),
+           "slip_verified": True}
     action, replies, plan_hint = decide(
         customer, {"slip"}, months, server, ocr, ctx)
     if action == "issue":
