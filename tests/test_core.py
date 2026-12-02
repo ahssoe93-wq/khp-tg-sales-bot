@@ -233,12 +233,17 @@ class TestRealPhrases(unittest.TestCase):
 
 class TestHowLongDecide(unittest.TestCase):
     def test_checking_slip_gets_checking_line_not_prices(self):
+        # v1.2: the checking line VARIES (never the single fixed
+        # "စစ်နေတုန်းဗျ" line) and is never the price list.
         cust = {"name": "Test", "form": None}
         action, replies, _ = core.decide(
             cust, {"how_long", "price"}, None, None, None,
             {"checking_slip": True})
         self.assertEqual(action, "reply_only")
-        self.assertIn("စစ်နေတုန်း", replies[0])
+        self.assertIn(replies[0], [
+            "စစ်ကြည့်နေတုန်းပါဗျ — ခဏလေးစောင့်ပေးနော် 🙏",
+            "ရတာနဲ့ ချက်ချင်း ကီးလေး ပို့ပေးပါ့မယ်ဗျ — ခနလေးနော် 😊",
+            "စစ်နေပါပြီဗျ၊ ပြီးတာနဲ့ ပြောပေးပါ့မယ်နော် 🙏"])
         self.assertNotIn("၄,၀၀၀", replies[0])
 
     def test_awaiting_slip_gets_instant_issue_promise(self):
@@ -394,14 +399,18 @@ class TestFreshPlan111(unittest.TestCase):
         self.assertNotEqual(action, "ask_slip")
         self.assertNotIn("2 လ (SG)", " ".join(replies))
 
-    def test_nothing_known_asks_months_not_both_questions(self):
+    def test_nothing_known_gets_fallback_not_months_interrogation(self):
+        # v1.2 (user 2026-12-03 04:36): gibberish with nothing known
+        # gets the short fallback — NEVER the months/server
+        # interrogation. (v1.1.1 asked months here; that behaviour
+        # is reversed for unparseable messages.)
         cust = {"name": "Test", "form": None}
         action, replies, _ = core.decide(
             cust, {"unknown"}, None, None, None, {})
-        self.assertEqual(action, "ask_months")
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", replies[0])
-        self.assertNotIn("ဘယ်ဆာဗာလေး ယူမလဲ၊ ဘယ်နှစ်လယူမလဲနော်",
-                         replies[0])
+        self.assertEqual(action, "reply_only")
+        self.assertIn("ဝယ်ချင်တာလား", replies[0])
+        self.assertNotIn("ဘယ်နှစ်လယူမလဲ", replies[0])
+        self.assertNotIn("slip လေး ပို့ပေးနော်", replies[0])
 
     def test_buy_with_stale_months_asks_months(self):
         # "ဝယ်မယ်" with months=2 left over must not declare "2 လ".
@@ -569,3 +578,289 @@ class TestLearningLogs(unittest.TestCase):
             since = int(t0.timestamp() * 1000)
             self.assertEqual(core.read_new_unknowns(d, since),
                              ["new one"])
+
+
+class TestSBHIntentsV12(unittest.TestCase):
+    """v1.2: SBH II teaching — new intents mined from the SBH II
+    inbox (Soe Tint, Khin Hnin Phyu, Tin Myo Naing, Nov 22-23)."""
+
+    def test_line_quality(self):
+        self.assertIn("line_quality", core.classify("လိုင်းကောင်းလာ"))
+        self.assertIn("line_quality",
+                      core.classify("လိုင်းကောင်းလား လိုင်းကောင်းတယ်နော်"))
+
+    def test_which_better(self):
+        self.assertIn("which_better",
+                      core.classify("SGနဲ့JPဘယ်ဒါပိုကောင်းလဲ"))
+        self.assertIn("which_better",
+                      core.classify("ဘယ်ဟာ ပိုကောင်းလဲ"))
+
+    def test_key_longevity(self):
+        self.assertIn("key_longevity",
+                      core.classify("ကီးခဏခဏလဲထိလာ"))
+        self.assertIn("key_longevity",
+                      core.classify("ခဏခဏလဲရတာလား"))
+
+    def test_trial_wording(self):
+        self.assertIn("trial", core.classify("အစမ်းကီးရမလား"))
+        self.assertIn("trial", core.classify("အစမ်း ကီးလေး ပေးလား"))
+
+    def test_buy_for_other(self):
+        self.assertIn("buy_for_other",
+                      core.classify("မိန်းမအတွက် SG 1လ"))
+        self.assertIn("buy_for_other",
+                      core.classify("သူငယ်ချင်းအတွက် ကီးဝယ်ချင်လို့"))
+        self.assertNotIn("buy_for_other", core.classify("SG 1လ"))
+
+    def test_purpose_jp(self):
+        self.assertIn("purpose_jp",
+                      core.classify("Japan Tiktok အတြက္ ကီးဝယ္လို့ရလား"))
+        self.assertNotIn("purpose_jp",
+                         core.classify("ဂျပန်သီချင်း နားထောင်ချင်လို့"))
+
+    def test_purpose_th(self):
+        self.assertIn("purpose_th",
+                      core.classify("Mobile Legend ထိုင်းမှာ ကစားဖို့ ဝယ်လို့ရလား"))
+        self.assertNotIn("purpose_th", core.classify("ထိုင်းစာ သင်ချင်လို့"))
+
+    def test_debt_ask(self):
+        self.assertIn("debt_ask",
+                      core.classify("အကြွေးဘယ်လောက်ပေးရမလဲ"))
+        self.assertIn("debt_ask",
+                      core.classify("ဟုတ် အကြွေးဘယ်နှစ်ကီးပေးရမလဲ"))
+
+    def test_joke_refusal(self):
+        # "မပေးတော့ဘူးကြာ 😄" is a JOKE, not a refusal (SBH II).
+        intents = core.classify("မပေးတော့ဘူးကြာ 😄")
+        self.assertIn("joke", intents)
+        self.assertNotIn("refusal", intents)
+        intents = core.classify("မယူတော့ဘူး")
+        self.assertIn("refusal", intents)
+        self.assertNotIn("joke", intents)
+
+    def test_credit_from_tomorrow(self):
+        self.assertIn("credit", core.classify(
+            "နောက်နေ့ ငွေလွှဲမယ် ခု ကီးထုတ်ပေးပါ 1 လစာ"))
+        self.assertIn("credit", core.classify(
+            "မနက်ဖြန် ငွေလွှဲမယ် ခု ကီးထုတ်ပေးပါ တစ်လစာပ့"))
+
+    def test_what_is_vpn(self):
+        for text in ("ဘာ VPN", "VPN ဆိုတာဘာလဲ", "ဒါ ဘာလဲ",
+                     "ဘယ်လို VPN လဲ", "VPN က ဘာလုပ်ပေးလဲ"):
+            self.assertIn("what_is_vpn", core.classify(text), text)
+
+    def test_how_to_use(self):
+        self.assertIn("how_to_use", core.classify("ဘယ်လိုသုံးရတာလဲ"))
+        self.assertIn("how_to_use", core.classify("သုံးနည်းလေး ပြောပြပါ"))
+
+    def test_gb_question(self):
+        self.assertIn("gb_question", core.classify("GB လိုလား"))
+        self.assertIn("gb_question", core.classify("GB က ဘာလဲ"))
+
+    def test_server_unavailable(self):
+        self.assertEqual(core.detect_unavailable_server("korea"),
+                         "ကိုရီးယား")
+        self.assertEqual(core.detect_unavailable_server("USA VPN ရလား"),
+                         "အမေရိက")
+        self.assertIsNone(core.detect_unavailable_server("SG ရလား"))
+        self.assertIsNone(core.detect_unavailable_server("JP ဝယ်မယ်"))
+        self.assertIn("server_unavailable", core.classify("korea"))
+
+
+class TestExtractKeyNameV12(unittest.TestCase):
+    def test_latin_token_with_plan(self):
+        self.assertEqual(core.extract_key_name("KyawZaw SG 2 လစာ"),
+                         "KyawZaw")
+
+    def test_name_after_word(self):
+        self.assertEqual(core.extract_key_name("JP နာမည် NayLinZaw"),
+                         "NayLinZaw")
+
+    def test_no_name_without_token(self):
+        self.assertIsNone(core.extract_key_name("SG 1လ"))
+        self.assertIsNone(core.extract_key_name("ဝယ်မယ်"))
+
+
+class TestDecideV12(unittest.TestCase):
+    def _decide(self, intents, ctx=None, cust=None):
+        cust = cust or {"name": "Test", "form": None}
+        return core.decide(cust, intents, None, None, None, ctx or {})
+
+    def test_line_quality_reply(self):
+        _a, replies, _p = self._decide({"line_quality"})
+        self.assertIn("လိုင်းကောင်းပါတယ်", replies[0])
+
+    def test_which_better_recommends_sg(self):
+        _a, replies, _p = self._decide({"which_better"})
+        self.assertIn("SG", replies[0])
+        self.assertIn("လဲပေး", replies[0])
+
+    def test_key_longevity_reply(self):
+        _a, replies, _p = self._decide({"key_longevity"})
+        self.assertIn("တစ်လလုံး", replies[0])
+
+    def test_joke_reply_keeps_key(self):
+        _a, replies, _p = self._decide({"joke"})
+        self.assertIn("စတာမှန်းသိပါတယ်နော်", replies[0])
+
+    def test_debt_ask_with_unpaid(self):
+        _a, replies, _p = self._decide(
+            {"debt_ask"}, {"unpaid_credit": [
+                {"key_tag": "AungKaw__1_12_2026", "server": "SG",
+                 "amount_ks": 10000},
+                {"key_tag": "NayWin__2_12_2026", "server": "JP",
+                 "amount_ks": 4000}]})
+        self.assertIn("14,000", replies[0])
+        self.assertIn("AungKaw__1_12_2026", replies[0])
+
+    def test_debt_ask_none(self):
+        _a, replies, _p = self._decide({"debt_ask"},
+                                        {"unpaid_credit": []})
+        self.assertIn("အကြွေး ကျန်တာ မရှိပါဘူးဗျ", replies[0])
+
+    def test_buy_for_other_asks_key_name(self):
+        action, replies, _p = self._decide({"buy_for_other"})
+        self.assertEqual(action, "ask_key_name")
+        self.assertIn("နာမည်", replies[0])
+
+    def test_purpose_jp_reply(self):
+        _a, replies, _p = self._decide({"purpose_jp"})
+        self.assertIn("JP", replies[0])
+        self.assertIn("TikTok", replies[0])
+
+    def test_purpose_th_reply(self):
+        _a, replies, _p = self._decide({"purpose_th"})
+        self.assertIn("TH", replies[0])
+
+    def test_whoami_honest_deflect(self):
+        _a, replies, _p = self._decide({"whoami"})
+        self.assertIn("အကူလေး", replies[0])
+        self.assertNotIn("လူပါဗျ", replies[0])
+
+    def test_ai_question_honest_deflect(self):
+        _a, replies, _p = self._decide({"ai_question"})
+        self.assertIn("အကူလေး", replies[0])
+
+    def test_not_working_diagnostic_first(self):
+        _a, replies, _p = self._decide({"not_working"})
+        self.assertIn("ချိတ်လို့ကိုမရတာလား", replies[0])
+        self.assertIn("Disconnect", replies[0])
+        self.assertIn("screenshot", replies[0])
+
+    def test_what_is_vpn_explanation_before_prices(self):
+        _a, replies, _p = self._decide({"what_is_vpn"})
+        self.assertIn("Outline", replies[0])
+        self.assertIn("၄,၀၀၀", replies[0])
+        self.assertLess(replies[0].index("Outline"),
+                        replies[0].index("၄,၀၀၀"))
+        self.assertIn("ဝယ်ချင်ရင်", replies[0])
+
+    def test_how_to_use_reply(self):
+        _a, replies, _p = self._decide({"how_to_use"})
+        self.assertIn("CONNECT", replies[0])
+
+    def test_gb_question_reply(self):
+        _a, replies, _p = self._decide({"gb_question"})
+        self.assertIn("400GB", replies[0])
+
+    def test_server_unavailable_reply(self):
+        _a, replies, _p = self._decide(
+            {"server_unavailable"}, {"server_asked": "ကိုရီးယား"})
+        self.assertIn("ကိုရီးယား", replies[0])
+        self.assertIn("SG / JP / TH", replies[0])
+
+    def test_scammer_denial_has_official_channels(self):
+        _a, replies, _p = self._decide({"scammer_ask"})
+        text = replies[0]
+        self.assertIn("Official Channel", text)
+        self.assertIn("https://t.me/khpgcpgroup", text)
+        self.assertIn("https://t.me/KHP25", text)
+        self.assertIn("https://www.facebook.com/114908534546345", text)
+        self.assertIn("https://www.facebook.com/1219321591257081", text)
+        self.assertIn("KHP CUS GROUP", text)
+
+    def test_unknown_fallback_varies(self):
+        cust = {"name": "Test", "form": None, "fallback_count": 0}
+        _a, r1, _p = core.decide(cust, {"unknown"}, None, None, None, {})
+        _a, r2, _p = core.decide(cust, {"unknown"}, None, None, None, {})
+        self.assertNotEqual(r1[0], r2[0])
+        for r in (r1[0], r2[0]):
+            self.assertNotIn("slip လေး ပို့ပေးနော်", r)
+            self.assertNotIn("စစ်နေတုန်း", r)
+            self.assertNotIn("ဘယ်နှစ်လယူမလဲ", r)
+
+    def test_unknown_with_plan_steers_to_slip(self):
+        cust = {"name": "Test", "form": None}
+        _a, replies, _p = core.decide(
+            cust, {"unknown"}, 1, "SG", None, {"awaiting_slip": True})
+        self.assertIn("1 လ (SG)", replies[0])
+        self.assertIn("slip လေး ပို့ပေးပါဗျ", replies[0])
+
+
+class TestSanitizeV12(unittest.TestCase):
+    """v1.2 (user 2026-12-03 04:45): slip #7 '🎁 K H P - GIFT 🎁'
+    and slip #9 'K H P - 25' — spaces/emoji in a display name must
+    never reach a panel (Marzban 422). Spaces -> underscore."""
+
+    def test_spaces_become_underscores(self):
+        self.assertEqual(core.clean_tag_name("K H P - 25"), "K_H_P_25")
+
+    def test_emoji_stripped(self):
+        self.assertEqual(core.clean_tag_name("🎁 K H P - GIFT 🎁"),
+                         "K_H_P_GIFT")
+
+    def test_plain_name_unchanged(self):
+        self.assertEqual(core.clean_tag_name("KyawZaw"), "KyawZaw")
+
+    def test_empty_falls_back_to_customer_id(self):
+        self.assertEqual(core.clean_tag_name("🎁🎁", 6281197849),
+                         "Customer_6281197849")
+        self.assertEqual(core.clean_tag_name("", None), "Customer")
+
+    def test_plan_key_sanitizes_with_user_id(self):
+        plan = core.plan_key({"name": "🎁 K H P - GIFT 🎁", "form": None},
+                             3, "SG", 6281197849)
+        self.assertTrue(plan["tag"].startswith("K_H_P_GIFT__"))
+        self.assertNotIn("🎁", plan["tag"])
+        self.assertNotIn(" ", plan["tag"])
+
+    def test_plan_key_fallback_name(self):
+        plan = core.plan_key({"name": "🎁🎁", "form": None}, 1, "SG", 111)
+        self.assertTrue(plan["tag"].startswith("Customer_111__"))
+
+
+class TestLooksLikeSlipV12(unittest.TestCase):
+    def test_chat_screenshot_is_not_a_slip(self):
+        self.assertFalse(core.looks_like_slip({
+            "amount_ks": None, "recipient": None, "qr_text": None,
+            "raw_text": "hello bro how are you see you tomorrow"}))
+
+    def test_qr_only_is_a_slip(self):
+        self.assertTrue(core.looks_like_slip({
+            "amount_ks": None, "recipient": None,
+            "qr_text": "KPRSC.abc", "raw_text": ""}))
+
+    def test_amount_only_is_a_slip(self):
+        self.assertTrue(core.looks_like_slip({
+            "amount_ks": 4000, "recipient": None, "qr_text": None,
+            "raw_text": "4,000.00 Ks"}))
+
+    def test_brand_marker_is_a_slip(self):
+        self.assertTrue(core.looks_like_slip({
+            "amount_ks": None, "recipient": None, "qr_text": None,
+            "raw_text": "KBZPay Payment Successful"}))
+
+
+class TestBlueBgOcrV12(unittest.TestCase):
+    """v1.2 (user 2026-12-03 04:27): the old single-threshold-160
+    OCR returned EMPTY text on a light-blue KBZPay phone
+    screenshot. The multi-variant OCR must read it."""
+
+    def test_blue_bg_kbzpay_slip_reads(self):
+        path = os.path.join(os.path.dirname(__file__),
+                            "test_slip_blue_bg.png")
+        out = core.ocr_slip(path)
+        self.assertTrue(out.get("confident"), out)
+        self.assertEqual(out.get("amount_ks"), 4000)
+        self.assertEqual(out.get("recipient"), "U Aung Hein Soe")
+        self.assertEqual(out.get("date"), "03/12/2026")

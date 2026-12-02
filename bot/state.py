@@ -34,7 +34,8 @@ def _default():
     return {"customers": {}, "issued_keys": [], "pending_slips": [],
             "credit_queue": [], "swaps": [], "server_down": {},
             "server_down_notified": [], "daily": {},
-            "broadcast_pending": {}}
+            "broadcast_pending": {}, "incident_alerts": [],
+            "failed_slips": {}}
 
 
 def load():

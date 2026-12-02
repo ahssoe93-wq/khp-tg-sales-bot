@@ -11,6 +11,7 @@ Marzban (SG PRE8S, TH TH-XI) and 3X-UI (JP PRE7J). Ported from
 """
 import base64
 import json
+import re
 import subprocess
 import time
 import urllib.error
@@ -20,6 +21,16 @@ import urllib.request
 from .config import GB, PANELS
 from .sales_core import MM, random_password
 from . import testkey
+
+
+def sanitize_tag(tag):
+    """Last line of defence before a tag reaches a panel (v1.2, user
+    2026-12-03 04:45): a Marzban/3X-UI client name may only contain
+    ASCII letters, digits and underscores — anything else (spaces,
+    emoji) is stripped here, so a display name can never 422 a
+    create. The double underscore in 'Name__D_M_YYYY' is preserved
+    (only disallowed characters are removed, never collapsed)."""
+    return re.sub(r"[^0-9A-Za-z_]", "", tag or "") or "Customer"
 
 
 def curl(args, cookie=None):
@@ -255,6 +266,7 @@ def unique_tag(server, base_tag, pw):
 
 def create_on_server(server, tag, total_gb, marz_exp, xui_exp, pw):
     """Create the key on the panel. Returns (ok, link, error)."""
+    tag = sanitize_tag(tag)
     cfg = PANELS[server]
     try:
         p = panel_for(server, pw)
@@ -307,7 +319,7 @@ def issue_key(plan, pw, dry_run=False):
     with a fresh password (a re-PUT does NOT fix a failed push).
     Returns (ok, link, error). In dry-run mode nothing is created."""
     server = plan["server"]
-    tag = plan["tag"]
+    tag = sanitize_tag(plan["tag"])
     if dry_run:
         return True, f"<key link for {tag}>", None
     tag = unique_tag(server, tag, pw)

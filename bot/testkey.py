@@ -69,8 +69,19 @@ def test_key(link, expected_ip=None, timeout=90):
     with open(tmp_cfg, "w") as fh:
         json.dump(cfg, fh)
     log_fh = open(log_path, "w")
-    proc = subprocess.Popen([sslocal, "-c", tmp_cfg],
-                            stdout=log_fh, stderr=subprocess.STDOUT)
+    try:
+        proc = subprocess.Popen([sslocal, "-c", tmp_cfg],
+                                stdout=log_fh, stderr=subprocess.STDOUT)
+    except Exception:
+        # sslocal missing / cannot spawn (the /ok stall of 2026-12-03
+        # 04:34): a test that cannot run is a FAILED test, never an
+        # exception escaping to the caller.
+        log_fh.close()
+        try:
+            os.remove(tmp_cfg)
+        except OSError:
+            pass
+        return False, ""
     ip = ""
     try:
         opened = False

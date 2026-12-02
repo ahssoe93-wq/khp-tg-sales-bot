@@ -77,13 +77,20 @@ def expiry_for(months, from_dt=None):
     return named, marzban_exp, xui_exp
 
 
-def clean_tag_name(name):
-    """Tag-safe name. Marzban usernames must be ASCII — strip anything
-    non-ASCII; fall back to 'Customer' when nothing is left."""
-    name = unicodedata.normalize("NFC", name or "Customer")
-    name = re.sub(r"\s+", "", name)
+def clean_tag_name(name, user_id=None):
+    """Tag-safe name. Marzban usernames must be plain ASCII with no
+    spaces — a name with spaces/emoji gets a 422 from the panel
+    (v1.2, user 2026-12-03 04:45: slips #7/#9, 'K H P - 25' and
+    '🎁 K H P - GIFT 🎁'). Spaces become underscores, emoji and all
+    other characters are stripped; if nothing is left, fall back to
+    'Customer_<user_id>'."""
+    name = unicodedata.normalize("NFC", name or "")
+    name = re.sub(r"\s+", "_", name)
     name = re.sub(r"[^0-9A-Za-z_]", "", name)
-    return name or "Customer"
+    name = re.sub(r"_+", "_", name).strip("_")
+    if not name:
+        return f"Customer_{user_id}" if user_id else "Customer"
+    return name
 
 
 def random_password(n=16):
@@ -99,48 +106,74 @@ MYA_MONTHS = {"ဇန်နဝါရီ": 1, "ဖေဖော်ဝါရီ": 2
               "ဒီဇင်ဘာ": 12}
 
 
-def ocr_slip(path):
-    """OCR a slip photo with tesseract (mya+eng, preprocessed).
-    Wave receipts print the amount in Myanmar digits; KBZPay in Latin.
-    Returns dict with amount_ks, date, recipient, raw_text, confident,
-    qr_text, qr_check, qr_date, qr_date_mismatch.
-    Confident = amount is a plan amount (4000/7000/10000) AND the
-    recipient is U Aung Hein Soe or Than Zaw Oo."""
-    out = {"amount_ks": None, "date": None, "recipient": None,
-           "raw_text": "", "confident": False}
-    # QR first: it must run even when OCR fails (tesseract missing etc.)
-    # — the QR alone gives a txn number to check for reuse.
-    out["qr_text"] = decode_qr(path)
-    out["qr_check"] = "none"
-    text = ""
+def _run_tesseract(img_path, psm):
+    r = subprocess.run(["tesseract", img_path, "stdout", "--psm",
+                        str(psm), "-l", "mya+eng"],
+                       capture_output=True, text=True, timeout=60)
+    return r.stdout or ""
+
+
+def _ocr_variant_texts(path):
+    """Yield (name, text) for each preprocessing variant of a slip
+    photo, best-first. A phone SCREENSHOT of a KBZPay/Wave slip
+    (blue background, white text) is destroyed by a single hard
+    threshold — light blue and white both pass 160, so the text
+    vanishes — so no single variant is trusted alone (v1.2, user
+    order 2026-12-03 04:27: a real blue-background screenshot
+    stalled at step 6 because of exactly this). The caller stops
+    early once a variant is confident, so clean slips cost nothing
+    extra."""
     try:
         from PIL import Image
         im = Image.open(path).convert("L")
-        w, h = im.size
-        im = im.resize((w * 2, h * 2), Image.LANCZOS)
-        im = im.point(lambda p: 255 if p > 160 else 0)
-        tmp = "/tmp/khp_bot_ocr_%d.png" % os.getpid()
-        im.save(tmp)
-        r = subprocess.run(["tesseract", tmp, "stdout", "--psm", "6",
-                            "-l", "mya+eng"],
-                           capture_output=True, text=True, timeout=60)
-        text = r.stdout or ""
+    except Exception:
+        return
+    w, h = im.size
+    big = im.resize((w * 2, h * 2), Image.LANCZOS)
+    variants = [
+        # 1. The old behaviour: 2x + hard threshold 160, psm 6.
+        ("thresh160", big.point(lambda p: 255 if p > 160 else 0)),
+        # 2. No threshold at all — keeps light-blue / white contrast
+        # that the hard threshold erases.
+        ("gray", big),
+    ]
+    try:  # 3. Adaptive threshold — local contrast, uneven screenshots.
+        import cv2
+        import numpy as np
+        arr = np.array(big)
+        adapt = cv2.adaptiveThreshold(
+            arr, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 31, 10)
+        from PIL import Image as _Image
+        variants.append(("adaptive", _Image.fromarray(adapt)))
+    except Exception:
+        pass
+    tmp = "/tmp/khp_bot_ocr_%d.png" % os.getpid()
+    try:
+        for name, img in variants:
+            try:
+                img.save(tmp)
+                yield name, _run_tesseract(tmp, 6)
+            except Exception:
+                continue
+        # 4. Sparse-text layout on the thresholded image — screenshots
+        # often scatter the amount / recipient far apart.
+        try:
+            variants[0][1].save(tmp)
+            yield "thresh160_psm11", _run_tesseract(tmp, 11)
+        except Exception:
+            pass
+    finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
-    except Exception:
-        try:
-            r = subprocess.run(["tesseract", path, "stdout", "--psm", "6",
-                                "-l", "mya+eng"],
-                               capture_output=True, text=True, timeout=60)
-            text = r.stdout or ""
-        except Exception:
-            # OCR unavailable — fall through with empty text; the QR
-            # check below still runs (qr_only, never a false mismatch).
-            text = ""
+
+
+def _parse_ocr_text(text):
+    """Pull amount / date / recipient out of one OCR pass. Pure
+    parsing — shared by every preprocessing variant."""
     text = text.translate(MYA_DIGITS)
-    out["raw_text"] = text
     # normalize: "4, 000.00" -> "4,000.00"; "4: 000.00" -> "4,000.00"
     norm_text = re.sub(r"(\d)\s*,\s*(\d)", r"\1,\2", text)
     norm_text = re.sub(r"(\d)\s*:\s*(\d)", r"\1,\2", norm_text)
@@ -159,23 +192,88 @@ def ocr_slip(path):
                 pass
     amounts = [a for a in amounts if a >= 1000]
     plan_amounts = [a for a in amounts if a in AMOUNT_TO_MONTHS]
-    out["amount_ks"] = plan_amounts[0] if plan_amounts else (
+    amount_ks = plan_amounts[0] if plan_amounts else (
         amounts[0] if amounts else None)
+    date = None
     m = re.search(r"(\d{1,2}/\d{1,2}/\d{4})", norm_text)
     if m:
-        out["date"] = m.group(1)
+        date = m.group(1)
     else:
         for name, num in MYA_MONTHS.items():
             m = re.search(r"(\d{1,2})\s*" + re.escape(name) +
                           r"\s*(\d{4})", norm_text)
             if m:
-                out["date"] = f"{int(m.group(1)):02d}/{num:02d}/{m.group(2)}"
+                date = f"{int(m.group(1)):02d}/{num:02d}/{m.group(2)}"
                 break
     low = norm_text.lower()
+    recipient = None
     if "aung hein soe" in low or "u aung hein" in low:
-        out["recipient"] = "U Aung Hein Soe"
+        recipient = "U Aung Hein Soe"
     elif "than zaw oo" in low:
-        out["recipient"] = "Than Zaw Oo"
+        recipient = "Than Zaw Oo"
+    return {"amount_ks": amount_ks, "date": date, "recipient": recipient,
+            "norm_text": norm_text}
+
+
+def _score_parsed(parsed, text_len):
+    """How much did one OCR variant find? A plan amount + recipient
+    is a confident slip; anything less ranks below it."""
+    s = 0
+    if parsed["amount_ks"] in AMOUNT_TO_MONTHS:
+        s += 4
+    elif parsed["amount_ks"]:
+        s += 2
+    if parsed["recipient"]:
+        s += 3
+    if parsed["date"]:
+        s += 1
+    return s + min(text_len, 2000) / 20000.0
+
+
+def ocr_slip(path):
+    """OCR a slip photo with tesseract (mya+eng, preprocessed).
+    Wave receipts print the amount in Myanmar digits; KBZPay in Latin.
+    Returns dict with amount_ks, date, recipient, raw_text, confident,
+    qr_text, qr_check, qr_date, qr_date_mismatch.
+    Confident = amount is a plan amount (4000/7000/10000) AND the
+    recipient is U Aung Hein Soe or Than Zaw Oo."""
+    out = {"amount_ks": None, "date": None, "recipient": None,
+           "raw_text": "", "confident": False}
+    # QR first: it must run even when OCR fails (tesseract missing etc.)
+    # — the QR alone gives a txn number to check for reuse.
+    out["qr_text"] = decode_qr(path)
+    out["qr_check"] = "none"
+    # Try the preprocessing variants in order, keeping the best result
+    # — and stop as soon as one is confident, so a clean slip costs
+    # exactly one tesseract run, as before.
+    best = None
+    best_score = -1.0
+    best_text = ""
+    gen = _ocr_variant_texts(path)
+    for _name, text in gen:
+        parsed = _parse_ocr_text(text)
+        score = _score_parsed(parsed, len(text))
+        if score > best_score:
+            best, best_score, best_text = parsed, score, text
+        if parsed["amount_ks"] in AMOUNT_TO_MONTHS \
+                and parsed["recipient"]:
+            gen.close()
+            break
+    if best is None:
+        # No variant produced anything (PIL/tesseract missing) — fall
+        # back to plain tesseract on the original file, as before.
+        try:
+            best_text = _run_tesseract(path, 6)
+            best = _parse_ocr_text(best_text)
+        except Exception:
+            best = {"amount_ks": None, "date": None, "recipient": None,
+                    "norm_text": ""}
+            best_text = ""
+    out["amount_ks"] = best["amount_ks"]
+    out["date"] = best["date"]
+    out["recipient"] = best["recipient"]
+    out["raw_text"] = best_text.translate(MYA_DIGITS)
+    norm_text = best["norm_text"]
     out["confident"] = (out["amount_ks"] in AMOUNT_TO_MONTHS
                         and out["recipient"] is not None)
     # ---- QR cross-check (user order 2026-12-03 01:40) ----
@@ -520,6 +618,31 @@ def classify_photo(ocr):
     return "unclear"
 
 
+_SLIP_BRAND_MARKERS = ("kbzpay", "kbz pay", "wavepay", "wave pay",
+                       "wave money")
+
+
+def looks_like_slip(ocr):
+    """Slip-evidence gate (v1.2, user 2026-12-03 04:41): a photo is
+    only a slip candidate if it actually looks like one — a
+    decodable QR, an amount-like number, a recipient-like name, or
+    KBZPay/Wave brand markers. A Telegram chat screenshot or random
+    photo has none of these and must never be called a slip, never
+    be "checked", never reach /pending. Slip WORDS alone
+    ("transaction", "successful") do not count — chat screenshots
+    contain those too."""
+    if not ocr:
+        return False
+    if ocr.get("qr_text"):
+        return True
+    if ocr.get("amount_ks") is not None:
+        return True
+    if ocr.get("recipient"):
+        return True
+    raw = (ocr.get("raw_text") or "").lower()
+    return any(m in raw for m in _SLIP_BRAND_MARKERS)
+
+
 # ---------------------------------------------------------------- intent
 def norm(text):
     return unicodedata.normalize("NFC", text or "").strip()
@@ -597,6 +720,53 @@ def detect_server(text):
     return None
 
 
+_UNAVAILABLE_SERVERS = {
+    "korea": "ကိုရီးယား", "korean": "ကိုရီးယား", "ကိုရီးယား": "ကိုရီးယား",
+    "usa": "အမေရိက", "america": "အမေရိက", "အမေရိက": "အမေရိက",
+    "uk": "အင်္ဂလန်", "england": "အင်္ဂလန်", "အင်္ဂလန်": "အင်္ဂလန်",
+    "vietnam": "ဗီယက်နမ်", "ဗီယက်နမ်": "ဗီယက်နမ်",
+    "india": "အိန္ဒိယ", "အိန္ဒိယ": "အိန္ဒိယ",
+    "australia": "သြစတြေးလျ", "သြစတြေးလျ": "သြစတြေးလျ",
+    "germany": "ဂျာမနီ", "ဂျာမနီ": "ဂျာမနီ",
+    "canada": "ကနေဒါ", "ကနေဒါ": "ကနေဒါ",
+    "russia": "ရုရှား", "ရုရှား": "ရုရှား"}
+
+
+def detect_unavailable_server(text):
+    """Display name of a server country the bot does NOT sell, named
+    as a whole word in the message — or None. (v1.2: "korea".)"""
+    t = norm(text).lower()
+    for tok in re.split(r"[\s,.;!?:/]+", t):
+        if tok in _UNAVAILABLE_SERVERS:
+            return _UNAVAILABLE_SERVERS[tok]
+    return None
+
+
+_RESERVED_NAME_TOKENS = {
+    "SG", "JP", "TH", "GB", "MB", "KS", "MO", "MONTH", "MONTHS", "L",
+    "လ", "လစာ", "HELLO", "HI", "HEY", "OK", "YES", "NO", "PLEASE",
+    "THANKS", "THANK", "OUTLINE", "VPN", "KEY", "KEYS"}
+
+
+def extract_key_name(text):
+    """A key-holder name given inside an order message (SBH II pattern):
+    'KyawZaw SG 2 လစာ' -> 'KyawZaw'; 'JP နာမည် NayLinZaw' -> 'NayLinZaw'.
+    Only when the message also names a server AND months — otherwise a
+    stray word is never treated as a name. Returns None otherwise."""
+    t = norm(text)
+    m = re.search(r"နာမည်\s*([A-Za-z][A-Za-z0-9_]{1,14})", t)
+    if m:
+        return clean_tag_name(m.group(1))
+    if not (detect_server(t) and detect_months(t)):
+        return None
+    for tok in re.split(r"\s+", t):
+        tok = tok.strip(".,!?:;")
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,14}", tok) \
+                and tok.upper() not in _RESERVED_NAME_TOKENS:
+            return clean_tag_name(tok)
+    return None
+
+
 def classify(text, has_photo=False):
     """Classify one customer message. Returns a set of intents."""
     t = norm(text).lower()
@@ -605,8 +775,19 @@ def classify(text, has_photo=False):
         out.add("slip")
     if not t and has_photo:
         return out
-    if has(t, "မယူတော့ဘူး", "ပိတ်လိုက်", "မလိုတော့ဘူး", "cancel", "မယူဘူး"):
-        out.add("refusal")
+    if has(t, "မယူတော့ဘူး", "ပိတ်လိုက်", "မလိုတော့ဘူး", "cancel",
+           "မယူဘူး", "မပေးတော့ဘူး"):
+        # A "refusal" said with a laugh is a JOKE (SBH II: "မပေးတော့ဘူးကြာ 😄",
+        # "အေးး အကြွေးဝယ်လို့ရတာဘကောင်းတယ် ပိုက်ဆံမပေးတော့ဘူးပေါ့") — never
+        # delete keys for a joke. A genuine refusal has no laugh in it.
+        if has(t, "ဟဟ", "ဟီးဟီး", "😄", "😂", "🤣", "စတာ", "ပေါ့"):
+            out.add("joke")
+        else:
+            out.add("refusal")
+    if has(t, "မနက်ဖြန်", "နောက်နေ့") and has(t, "ထုတ်ပေး"):
+        # "နောက်နေ့ ငွေလွှဲမယ် ခု ကီးထုတ်ပေးပါ" — key NOW, pay tomorrow:
+        # that is a credit request (SBH II Soe Tint pattern).
+        out.add("credit")
     if has(t, "တရုတ်", "china", "chinese"):
         out.add("chinese")
     if has(t, "unlimited"):
@@ -646,8 +827,61 @@ def classify(text, has_photo=False):
     if "key_not_received" not in out and has(t, "မရ"):
         out.add("not_working")
     if has(t, "စမ်းသုံး", "trial", "အခမဲ့", "free", "စမ်းကြည့်",
-           "အစမ်းသုံး"):
+           "အစမ်းသုံး", "အစမ်း"):
         out.add("trial")
+    # Purpose questions (SBH II): what the key is FOR decides the
+    # server — TikTok Japan -> JP, Thai location / games -> TH. Only
+    # when the message ASKS (buy / "ရလား" / "လို့ရ") — a plain
+    # statement that mentions a game is not a server question.
+    _asking = has(t, "ရလား", "လား", "ဝယ်", "လို့ရ", "ရမလား")
+    if _asking and has(t, "tiktok", "tik tok", "japan", "ဂျပန်"):
+        out.add("purpose_jp")
+    if _asking and has(t, "thai", "ထိုင်း", "thailand", "game", "ဂိမ်း",
+                       "mobile legend"):
+        out.add("purpose_th")
+    # Buying for someone else (SBH II: "မိန်းမအတွက် SG ထုတ်ပေး") — the
+    # key goes under THAT person's name, so the bot must ask for it.
+    if has(t, "အတွက်") and has(t, "မိန်းမ", "သူငယ်ချင်း", "အစ်ကို",
+                                "အစ်မ", "ညီ", "ညီမ", "သူ့", "မိသား"):
+        out.add("buy_for_other")
+    # Debt question (SBH II: "အကြွေးဘယ်နှစ်ကီးပေးရမလဲ" -> itemised
+    # list) — NOT a new credit request.
+    if has(t, "အကြွေး") and has(t, "ဘယ်လောက်", "ဘယ်နှစ်", "ပေးရ",
+                                 "ပေးရမလဲ"):
+        out.add("debt_ask")
+    # Line quality / which server is better / key longevity (SBH II
+    # Tin Myo Naing thread, 2026-11-23).
+    if has(t, "လိုင်းကောင်း", "line ကောင်း", "လိုင်းကောင်းတယ်"):
+        out.add("line_quality")
+    if has(t, "ပိုကောင်း", "ဘယ်ဒါပိုကောင်း", "ဘယ်ဟာပိုကောင်း",
+           "ဘယ်ဆာဗာပိုကောင်း"):
+        out.add("which_better")
+    if has(t, "ခဏခဏလဲ", "လဲထိ", "ဘယ်နှစ်ခါလဲ", "လဲရတာလား"):
+        out.add("key_longevity")
+    # "ဘာ VPN" asks what the VPN IS — not what it costs (v1.2, user
+    # 2026-12-03 04:35: the bot answered a "what VPN" question with
+    # the price list). Never jump straight to prices on this one.
+    if has(t, "ဘာ vpn", "vpn ဆိုတာ", "ဒါ ဘာလဲ", "ဘယ်လို vpn",
+           "vpn က ဘာလုပ်", "vpn ဘာလဲ", "ဘာလဲ vpn"):
+        out.add("what_is_vpn")
+    # "ဘယ်လိုသုံးရတာလဲ" — how do I USE it (v1.2, user 2026-12-03
+    # 04:36: the checking gate swallowed this with the checking
+    # line). A real question, never a checking line.
+    if has(t, "ဘယ်လိုသုံး", "သုံးနည်း", "ဘယ်လိုချိတ်",
+           "ဘယ်လိုစသုံး"):
+        out.add("how_to_use")
+    # "GB လိုလား" — do I need GB / what is GB (v1.2, user 2026-12-03
+    # 04:36). NOT gb_check (that one asks how much GB is LEFT).
+    if has(t, "gb လိုလား", "gb လိုတယ်", "gb က ဘာလဲ", "gb ဘာလဲ",
+           "gb လိုအပ်လား", "gb ဆိုတာ"):
+        out.add("gb_question")
+    # A server the bot does NOT sell (v1.2, user 2026-12-03 04:41:
+    # "korea" got the slip nudge) — a bare country name that is not
+    # SG/JP/TH. Only whole-word matches: "usa" must not fire inside
+    # another word. Japan / Singapore / Thailand map to JP/SG/TH
+    # and are NOT unavailable.
+    if detect_unavailable_server(t):
+        out.add("server_unavailable")
     if has(t, "ဝယ်မယ်", "ဝယ်ချင်တယ်", "ဝယ်ချင်လို့", "ထပ်ဝယ်", "ယူမယ်",
            "ယူပါမယ်", "ယူပါ", "လိုချင်တယ်", "buy", "ဝယ်လို့ရ", "ဝယ်မို့",
            "ဝယ်မလို့", "သက်တမ်းကုန်", "ကုန်တော့", "ကုန်တာ"):
@@ -731,6 +965,26 @@ def price_short():
     return ("၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
             "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
             "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။")
+
+
+# How-to for a FIRST-TIME buyer (SBH II pattern: the key goes alone,
+# the how-to follows as its own message). TG-adapted from the user's
+# SBH how-to template: COPY CODE instead of long-press, because the
+# key arrives in a code block. ONE message, steps in order — the KHP
+# thread taught that a split how-to with skipped steps reads like a
+# robot (2026-11-22 21:30).
+HOW_TO_TG = (
+    "❤️ Outline app ထဲ ကီးထည့်နည်း ❤️\n\n"
+    "၁။ အပေါ်က ကီးလေးကို COPY CODE နှိပ်ပြီး ကူးပါဗျ\n"
+    "၂။ Outline VPN app ကို ဖွင့်ပါ (မရှိသေးရင် Play Store / App Store ကနေ "
+    "Outline VPN လို့ ရိုက်ရှာပြီး download လုပ်ပါဗျ)\n"
+    "၃။ အပေါ်ညာဘက်ထောင့်က + ကို နှိပ်ပါ\n"
+    "၄။ ကျလာတဲ့ အကွက်ကို ဖိပြီး Paste ကို နှိပ်ပါ\n"
+    "၅။ CONFIRM ကို နှိပ်ပါ\n"
+    "၆။ CONNECT ကို နှိပ်ပါ — အလယ်က အဝိုင်းလေး အစိမ်းရောင် ပြောင်းသွားရင် "
+    "သုံးလို့ရပါပြီ 😊\n\n"
+    "နီနေတယ်ဆိုရင် ကီး copy ကူးတာ အကုန်မပါလာလို့ပါဗျ — COPY CODE ကနေ "
+    "ပြန်ကူးကြည့်ပါနော်။")
 
 
 def pick(*variants):
@@ -872,6 +1126,11 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
             fresh_months = months
         if expecting == "months" and text_months and server:
             fresh_server = server
+        if ctx.get("plan_fresh") and months and server:
+            # The name answer completed the plan (buy-for-other): the
+            # stored months/server were confirmed in THIS flow.
+            fresh_months = months
+            fresh_server = server
     eff_months = fresh_months or slip_amount_months
 
     if "refusal" in intents:
@@ -881,6 +1140,15 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  "ငွေပေးစရာ မလိုတော့ပါဘူးနော်။\n\n"
                  "ကျေးဇူးတင်ပါတယ်ဗျ 🙏"],
                 None)
+    if "joke" in intents:
+        # A refusal said as a joke (SBH II) — light reply, and the
+        # keys stay exactly as they are. Never delete for a joke.
+        return ("reply_only",
+                [pick(f"{head}၊ ဟဟ 😄 စတာမှန်းသိပါတယ်နော် — ငွေလေးက "
+                      f"အဆင်ပြေတဲ့အခါမှ လွှဲပေးပါနော်၊ အလျင်မလိုပါဘူးဗျ 🙏",
+                      f"{head}၊ ဟီးဟီး စတာမှန်းသိပါတယ်နော် 😊 အဆင်ပြေတဲ့အခါမှ "
+                      f"လွှဲပေးပါနော် — ကီးလေး သုံးလို့ အဆင်ပြေရဲ့လားဗျ 🙏")],
+                None)
     if "blessing" in intents:
         return "reply_only", ["ကျေးဇူးတင်ပါတယ်ဗျ 🙏"], None
     if "goodnight" in intents:
@@ -888,20 +1156,40 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if "scammer_ask" in intents:
         # An accusation needs a real human answer — deny calmly,
         # reassure, offer help. Never the slip nudge (v1.1.1).
+        # (v1.2, user 2026-12-03 04:40) invite them to verify in
+        # the official channels — every link below was resolved
+        # live and is real: TG group t.me/khpgcpgroup, @KHP25, and
+        # the two FB pages by Graph page id. The other CUS groups
+        # have no public username, so they are named without a link
+        # — never invent a URL.
         return ("reply_only",
                 ["မဟုတ်ပါဘူးဗျ 😊 ကျွန်တော်တို့က လူလိမ်မဟုတ်ပါဘူးနော် — "
                  "KHP Outline VPN ကို နှစ်နဲ့ချီပြီး ရောင်းနေတာပါ၊ ဝယ်သူတွေ "
                  "အများကြီး ရှိပါတယ်ဗျ 🙏\n\n"
+                 "မယုံသေးရင် Official Channel တွေမှာ သွားကြည့်လို့ရပါတယ်ဗျ — "
+                 "Telegram Group: https://t.me/khpgcpgroup (KHP - OUTLINE KEY)၊ "
+                 "KHP CUS GROUP နဲ့ အခြား CUS Group တွေမှာလည်း ဝယ်သူတွေ "
+                 "အများကြီး ရှိပါတယ်ဗျ။ Telegram: https://t.me/KHP25\n"
+                 "Facebook Page: https://www.facebook.com/114908534546345 "
+                 "(KHP - Outline VPN Premium Keys) နဲ့ "
+                 "https://www.facebook.com/1219321591257081 "
+                 "(SBH - Net Shield II) မှာလည်း ကြည့်လို့ရပါတယ်ဗျ။\n\n"
                  "စိတ်ပူတာကို နားလည်ပါတယ်နော် — ကီးလေး သုံးလို့ အဆင်မပြေတာ၊ "
                  "ငွေနဲ့ ပတ်သက်ပြီး မေးချင်တာ ရှိရင် ပြောပေးပါဗျ၊ "
                  "သေသေချာချာ ရှင်းပြပေးပါ့မယ်နော်။"], None)
     if "whoami" in intents:
+        # SBH II taught this the hard way: customers see through a
+        # fake human name ("စက်ရုပ်မှန်းသိသာတယ်"). Honest deflect —
+        # the Page's helper, not a made-up person.
         return ("reply_only",
-                ["ကျွန်တော် ထက်လင်းအောင်ပါဗျ၊ အရောင်း၀န်ထမ်းပါ 😊"], None)
+                ["ကျွန်တော်က KHP အရောင်းဘက်က ကူညီပေးနေတဲ့ အကူလေးပါဗျ 😊 "
+                 "ကီးလေး အဆင်ပြေအောင် ကူညီပေးနေပါတယ်နော် — "
+                 "ဘာကူညီပေးရမလဲနော်။"], None)
     if "ai_question" in intents:
         return ("reply_only",
-                ["လူပါဗျ၊ အရောင်း၀န်ထမ်းပါ 😊\n\n"
-                 "ကီးလေးနဲ့ ပတ်သက်ပြီး ဘာကူညီပေးရမလဲနော်။"], None)
+                ["😄 မှန်ပါတယ်ဗျ — ကျွန်တော်က KHP အရောင်းဘက်က ကူညီပေးနေတဲ့ "
+                 "အကူလေးပါဗျ။ ကီးလေး အဆင်ပြေအောင် အကောင်းဆုံး ကူညီပေးနေပါတယ်နော် "
+                 "— ဘာကူညီပေးရမလဲနော် 😊"], None)
     if "unlimited" in intents:
         return ("reply_only",
                 ["ဟုတ်ကဲ့ဗျ 😊\n\n"
@@ -946,9 +1234,24 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                       f"ကောင်းပါပြီနော် — တစ်ခုခု လိုအပ်ရင် ပြောပေးပါဗျ 🙏",
                       f"{head}၊ အဆင်ပြေသွားပြီဆိုတော့ ဝမ်းသာပါတယ်ဗျ 😊 "
                       f"လိုအပ်တာ ရှိရင် အချိန်မရွေး ပြောပေးနော် 🙏")], None)
-    if "swap_ask" in intents:
+    # A "swap" question from someone whose key is failing but who
+    # owns no key yet (SBH II, Soe Tint) is a diagnostic + policy
+    # question, not a swap — skip this block so the not_working
+    # branch below answers it.
+    if "swap_ask" in intents and not (
+            "not_working" in intents and not ctx.get("has_key")):
         if fresh_server:
             return "swap_issue", [], (eff_months, fresh_server)
+        if not ctx.get("has_key"):
+            # Asked about replacement BEFORE buying: the POLICY
+            # promise (Page takes responsibility), not a server
+            # question — there is no key to swap yet.
+            return ("reply_only",
+                    [f"{head}၊ ရပါတယ်ဗျ 😊 ကီးလေး သုံးမရရင် အသစ်နဲ့ "
+                     f"လဲပေးပါတယ်ဗျ — Page က တာဝန်ယူပါတယ်နော်။ အရင် "
+                     f"Outline app ကို ပိတ်ပြီး ပြန်ဖွင့်၊ ဖုန်း restart "
+                     f"လုပ်ပြီး ပြန်စမ်းကြည့်ပေးနော် — အဲဒါလုပ်ပြီးလည်း "
+                     f"မရရင် ပြောပေးပါ၊ အသစ်နဲ့ လဲပေးပါ့မယ်ဗျ 🙏"], None)
         return ("reply_only",
                 [f"{head}၊ ဘယ်ဆာဗာလေးနဲ့ လဲပေးရမလဲနော် — SG လား၊ "
                  f"JP လား၊ TH လား။"], None)
@@ -957,16 +1260,23 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
             # Trial-key returner: used the auto-reply trial keys, came
             # back when the trial rotated. Ask with tact.
             return ("reply_only", [trial_returner_message(head)], None)
+        # Ask WHAT is wrong first (SBH II / WWW pattern: "ချိတ်ပီး
+        # သုံးမရတာလား / မချိတ်တာလား" + is the key visible, does
+        # CONNECT turn green?) — then the quick steps. A bare step
+        # list without the question reads like a recording.
         return ("reply_only",
-                [pick(f"{head}၊ စိတ်မပူပါနဲ့နော်၊ ကူညီပေးမယ်ဗျ 😊\n\n"
+                [pick(f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 တစ်ခုလောက် ပြောပေးပါနော် — "
+                      f"Outline app ထဲမှာ ကီးလေး ပေါ်နေပြီလား၊ CONNECT နှိပ်လိုက်တဲ့အခါ "
+                      f"အစိမ်းရောင် ပေါ်လာလား၊ ဒါမှမဟုတ် ချိတ်လို့ကိုမရတာလားဗျ။\n\n"
                       f"အရင်ဆုံး ဒီလိုလေး လုပ်ကြည့်ပေးနော် — Outline app ထဲမှာ "
                       f"ကီးလေးကို Disconnect လုပ်ပြီး ပြန်ချိတ်ကြည့်ပါ၊ app ကို "
                       f"ပိတ်ပြီး ပြန်ဖွင့်ကြည့်ပါ၊ ပြီးရင် ဖုန်းကို restart "
                       f"လုပ်ကြည့်ပါ။ WiFi သုံးနေရင် data နဲ့ ပြောင်းစမ်းကြည့်ပါ။\n\n"
                       f"လုပ်ကြည့်ပြီးလည်း မရသေးရင် screenshot လေး ပို့ပေးနော် — "
                       f"လိုအပ်ရင် ကီးအသစ်နဲ့ လဲပေးပါ့မယ်ဗျ 🙏",
-                      f"{head}၊ တောင်းပန်ပါတယ်နော် 🙏 ကီးလေး မချိတ်တာကို "
-                      f"ကူညီပေးမယ်ဗျ။\n\n"
+                      f"{head}၊ စိတ်မပူပါနဲ့နော်၊ ကူညီပေးမယ်ဗျ 😊\n\n"
+                      f"ချိတ်ပီး သုံးမရတာလား၊ ချိတ်လို့ကိုမရတာလား ပြောပေးပါဗျ — "
+                      f"app ထဲမှာ ကီးလေး ပေါ်နေပြီလား။\n\n"
                       f"Outline app ကို ပိတ်ပြီး ပြန်ဖွင့်၊ ကီးလေးကို "
                       f"Disconnect လုပ်ပြီး ပြန်ချိတ်၊ ဖုန်း restart လုပ်ပြီး "
                       f"ပြန်စမ်းကြည့်ပေးနော် — WiFi နဲ့ မရရင် data နဲ့ "
@@ -1016,20 +1326,40 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("ask_server",
                 [f"{head}၊ ငွေလွှဲပြီးပြီဆိုတာ သိပါပြီဗျ ✅ ဘယ်ဆာဗာ "
                  f"ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။"], None)
+    if "debt_ask" in intents:
+        # "အကြွေးဘယ်နှစ်ကီးပေးရမလဲ" (SBH II) — an itemised debt list,
+        # never a new credit key. The debt total is what the customer
+        # asked for.
+        unpaid = ctx.get("unpaid_credit") or []
+        if not unpaid:
+            return ("reply_only",
+                    [f"{head}၊ အကြွေး ကျန်တာ မရှိပါဘူးဗျ 😊"], None)
+        lines = [f"{head}၊ အကြွေး ကျန်တာလေးတွေ ပြောပြမယ်ဗျ 🙏\n"]
+        total = 0
+        for e in unpaid:
+            lines.append(f"• {e['key_tag']} ({e['server']}) — "
+                         f"{e['amount_ks']:,} ကျပ်")
+            total += e["amount_ks"]
+        lines.append(f"\nစုစုပေါင်း {total:,} ကျပ်ပါဗျ — အဆင်ပြေတဲ့အခါ "
+                     f"လွှဲပေးပါဗျ 🙏")
+        return ("reply_only", ["\n".join(lines)], None)
     if "credit" in intents:
         # Credit rule: key NOW, pay later. Issue on credit when server
-        # + months are known; otherwise ask.
+        # + months are known; otherwise ask — as ask_server /
+        # ask_months ACTIONS (not reply_only), so the handler sets
+        # expecting and the bare "SG" / "3" answer completes the plan
+        # instead of looping.
         if fresh_server and eff_months:
             return "issue_credit", [], (eff_months, fresh_server)
         if fresh_server and not eff_months:
-            return ("reply_only",
+            return ("ask_months",
                     [f"{head}၊ အကြွေးရပါတယ်နော် 😊 ဘယ်နှစ်လယူမလဲနော် — "
                      f"၁ လ၊ ၂ လ၊ ၃ လ။"], None)
         if eff_months and not fresh_server:
-            return ("reply_only",
+            return ("ask_server",
                     [f"{head}၊ အကြွေးရပါတယ်နော် 😊 {eff_months} လ ယူမယ်နော်။ "
                      f"SG လား၊ JP လား၊ TH လား။"], None)
-        return ("reply_only",
+        return ("ask_months",
                 [f"{head}၊ အကြွေးရပါတယ်နော် 😊 ဘယ်ဆာဗာလေး ယူမလဲ၊ "
                  f"ဘယ်နှစ်လယူမလဲနော် — SG / JP / TH၊ ၁ လ / ၂ လ / ၃ လ။"],
                 None)
@@ -1049,6 +1379,30 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("reply_only",
                 [f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 စိတ်ဆိုးနေတာ နားလည်ပါတယ်နော် — "
                  f"ဘာကူညီပေးရမလဲနော် 😊"], None)
+    if "purpose_jp" in intents:
+        # "Japan TikTok အတွက် ကီးဝယ်လို့ရလား" (SBH II) — what the key
+        # is FOR decides the server. Answer the purpose first, then
+        # the price — never a bare "ဘယ်နှစ်လယူမလဲ".
+        return ("reply_only",
+                [f"{head}၊ ဝယ်လို့ရပါတယ်ဗျ 😊 Japan TikTok သုံးဖို့ဆိုရင် JP ကီးလေး "
+                 f"ဝယ်ရပါမယ်ဗျ — JP server နဲ့ ချိတ်လိုက်ရင် Japan IP ရမှာမို့ "
+                 f"TikTok Japan ကို သုံးလို့ရပါတယ်ဗျ။ တစ်ကီး 4,000 ကျပ်၊ 400GB၊ "
+                 f"၁ လသုံးလို့ရပါတယ်ဗျ။\n\nဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ။"],
+                None)
+    if "purpose_th" in intents:
+        return ("reply_only",
+                [f"{head}၊ ရပါတယ်ဗျ 😊 Thai location လိုတာဆိုရင် TH ကီးလေး သုံးပါဗျ — "
+                 f"TH server နဲ့ ချိတ်လိုက်ရင် Thai IP ရမှာမို့ Thai လိုတဲ့ game / account "
+                 f"တွေ သုံးလို့ရပါတယ်ဗျ။ တစ်ကီး 4,000 ကျပ်၊ 400GB၊ "
+                 f"၁ လသုံးလို့ရပါတယ်ဗျ။\n\nဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ။"],
+                None)
+    if "buy_for_other" in intents and not customer.get("key_name"):
+        # Buying for someone else (SBH II: "မိန်းမအတွက် SG ထုတ်ပေး")
+        # — the key goes under THAT person's name. Ask for it; the
+        # handler turns the answer into the plan (ask_key_name).
+        return ("ask_key_name",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 ဘယ်သူ့နာမည်နဲ့ ထုတ်ပေးရမလဲနော် — "
+                 f"နာမည်လေး ပြောပေးပါဗျ။"], None)
     if "buy" in intents:
         # Same plan repeated while a slip is already awaited: never
         # re-send the full plan prompt — one short nudge only.
@@ -1092,7 +1446,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # Checked BEFORE price: "ဘယ်လောက်ကြာမလဲ" contains "ဘယ်လောက်"
         # and must never answer with the price list mid-flow.
         if ctx.get("checking_slip"):
-            return ("reply_only", ["စစ်နေတုန်းဗျ၊ ခနလေးဗျ 🙏"], None)
+            # Never the single fixed line again (v1.2, user
+            # 2026-12-03 04:28) — vary it like the handler does.
+            return ("reply_only",
+                    [pick("စစ်ကြည့်နေတုန်းပါဗျ — ခဏလေးစောင့်ပေးနော် 🙏",
+                          "ရတာနဲ့ ချက်ချင်း ကီးလေး ပို့ပေးပါ့မယ်ဗျ — ခနလေးနော် 😊",
+                          "စစ်နေပါပြီဗျ၊ ပြီးတာနဲ့ ပြောပေးပါ့မယ်နော် 🙏")],
+                    None)
         if ctx.get("awaiting_slip"):
             return ("reply_only",
                     ["slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏"],
@@ -1110,6 +1470,80 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  f"🇯🇵 JP — လိုင်းကောင်းတယ်\n"
                  f"🇹🇭 TH — လိုင်းကောင်းတယ်\n\n"
                  f"ဘယ်ဆာဗာ ယူမလဲနော်။"], None)
+    if "line_quality" in intents:
+        # "လိုင်းကောင်းလား" (SBH II Tin Myo Naing) — the line IS good,
+        # with the honest caveat that the customer's own line can be
+        # slow sometimes. Offer a trial to prove it.
+        return ("reply_only",
+                [f"{head}၊ လိုင်းကောင်းပါတယ်နော် 😊\n\n"
+                 f"ကျွန်တော်တို့ ကီးလေးတွေက SG နဲ့ JP ဆာဗာတွေပေါ်မှာ ချိတ်သုံးရတာမို့ "
+                 f"လိုင်းက တည်ငြိမ်ပြီး ကောင်းပါတယ်ဗျ။ တခါတလေ ကိုယ့်ဖုန်းလိုင်းကိုယ်တိုင် "
+                 f"နှေးတာမျိုးလည်း ဖြစ်တတ်ပါတယ်နော်။\n\n"
+                 f"အစမ်းကီးလေးနဲ့ အရင် စမ်းကြည့်လို့ရပါတယ်ဗျ — SG လား JP လား ပြောပေးပါဗျ။"],
+                None)
+    if "which_better" in intents:
+        # "SGနဲ့JPဘယ်ဒါပိုကောင်းလဲ" (SBH II) — both good, SG a touch
+        # faster/more stable for most, free swap to JP if SG is slow.
+        return ("reply_only",
+                [f"{head}၊ SG နဲ့ JP နှစ်ခုလုံး လိုင်းကောင်းပါတယ်နော် 😊\n\n"
+                 f"အများစုအတွက်တော့ SG ကီးလေးက နည်းနည်းပိုမြန်ပြီး တည်ငြိမ်တယ်ဗျ။ "
+                 f"JP ကီးလေးကလည်း ကောင်းပါတယ်နော် — SG နဲ့ သုံးကြည့်လို့ နှေးတယ်ဆိုရင် "
+                 f"JP နဲ့ လဲပေးလို့ရပါတယ်ဗျ။\n\n"
+                 f"ဘယ်ဆာဗာ ယူမလဲနော် — SG လား၊ JP လား။"], None)
+    if "key_longevity" in intents:
+        # "ကီးခဏခဏလဲထိလာ" (SBH II) — one key lasts the whole month.
+        return ("reply_only",
+                [f"{head}၊ မလဲရပါဘူးဗျ 😊 တစ်ကီးတည်းနဲ့ တစ်လလုံး သုံးလို့ရပါတယ်နော် — "
+                 f"၁ လ 400GB ကီးလေးဆိုရင် တစ်လပြည့်မှ ဒါမှမဟုတ် 400GB ကုန်မှ "
+                 f"ကီးအသစ်လဲရတာပါဗျ။ နေ့တိုင်း ကီးလဲနေရတာမျိုး မရှိပါဘူးနော်။"],
+                None)
+    if "what_is_vpn" in intents:
+        # "ဘာ VPN" (user 2026-12-03 04:35) — explain WHAT it is
+        # first, in 2–3 short lines, THEN the prices briefly, and
+        # ask if they want to buy. Never prices only.
+        return ("reply_only",
+                [f"{head}၊ KHP Outline VPN လေးပါဗျ 😊\n\n"
+                 f"Outline (Shadowsocks) VPN လေးပါ — SG / JP / TH ဆာဗာ ၃ ခု "
+                 f"ရှိပြီး၊ Facebook / YouTube / TikTok နဲ့ ပိတ်ထားတဲ့ site တွေ "
+                 f"ဖွင့်လို့ရပါတယ်ဗျ။ ဖုန်းမှာရော ကွန်ပျူတာမှာရော "
+                 f"သုံးလို့ရပါတယ်နော်။\n\n"
+                 f"စျေးလေးကတော့ ၁ လ 400GB ၄,၀၀၀ ကျပ်၊ ၂ လ 1000GB ၇,၀၀၀ ကျပ်၊ "
+                 f"၃ လ 1500GB ၁၀,၀၀၀ ကျပ်ပါဗျ။\n\n"
+                 f"ဝယ်ချင်ရင် ပြောပေးနော် — ဘယ်ဆာဗာ ယူမလဲနော် 😊"],
+                None)
+    if "how_to_use" in intents:
+        # "ဘယ်လိုသုံးရတာလဲ" (user 2026-12-03 04:36) — the short
+        # version of the how-to: buy a key, copy it, paste into
+        # Outline, CONNECT. A real answer, never a checking line.
+        return ("reply_only",
+                [f"{head}၊ လွယ်ပါတယ်ဗျ 😊\n\n"
+                 f"၁။ ကီးလေး ဝယ်ပါ (၁ လ 400GB ၄,၀၀၀ ကျပ်ပါဗျ)\n"
+                 f"၂။ ကီးလေးကို copy ကူးပါ\n"
+                 f"၃။ Outline VPN app ကို ဖွင့်ပြီး + ကို နှိပ်ပါ\n"
+                 f"၄။ Paste လုပ်ပြီး CONNECT နှိပ်ပါ — အစိမ်းရောင် "
+                 f"ပြောင်းသွားရင် သုံးလို့ရပါပြီဗျ။\n\n"
+                 f"ကီးလေး ဝယ်ချင်ရင် ဘယ်ဆာဗာ ယူမလဲနော် — SG / JP / TH 😊"],
+                None)
+    if "gb_question" in intents:
+        # "GB လိုလား" (user 2026-12-03 04:36) — GB is the data
+        # allowance inside the key, not something the customer
+        # buys separately.
+        return ("reply_only",
+                [f"{head}၊ GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏပါဗျ 😊\n\n"
+                 f"၁ လ ကီးလေးဆိုရင် 400GB ပါတယ်ဗျ — တစ်လအတွင်း "
+                 f"400GB အထိ သုံးလို့ရပါတယ်နော်။ သပ်သပ် GB ဝယ်စရာ "
+                 f"မလိုပါဘူးဗျ၊ ကီးဖိုးထဲမှာ ပါပြီးသားပါဗျ။\n\n"
+                 f"ကီးလေး ဝယ်ချင်ရင် ဘယ်ဆာဗာ ယူမလဲနော် — SG / JP / TH 😊"],
+                None)
+    if "server_unavailable" in intents:
+        # "korea" (user 2026-12-03 04:41) — a server the bot does
+        # not sell. Say so plainly and name the three that exist.
+        # Never the slip nudge, never a plan interrogation.
+        asked = ctx.get("server_asked") or "အဲ့ ဆာဗာ"
+        return ("reply_only",
+                [f"{head}၊ {asked} ဆာဗာ မရှိပါဘူးဗျ 😅 SG / JP / TH ၃ ခုပဲ "
+                 f"ရှိပါတယ်နော် — ဘယ်ဆာဗာ ယူမလဲနော်။"],
+                None)
     if "how_are_you" in intents:
         return ("reply_only",
                 ["နေကောင်းပါတယ်ဗျ 😊 မေးပေးတာ ကျေးဇူးတင်ပါတယ်နော် 🙏"],
@@ -1135,6 +1569,43 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     # BOTH questions without ever setting expecting, so a bare "SG"
     # or "3" looped forever. Only FRESH pieces count (see above): a
     # stored plan from an earlier flow never declares a plan here.
+    if intents == {"unknown"} and not ctx.get("text_months") \
+            and not ctx.get("text_server") and not ctx.get("plan_fresh"):
+        # Gibberish / unparseable (user 2026-12-03 04:36: "Jjg",
+        # "okhff", "ငါမျိုး", "တတပြီ"): a short natural fallback,
+        # varied by ROTATION (never the same template twice in a
+        # row) — never the slip nudge, never the checking line,
+        # never the months/server interrogation. If a plan is in
+        # progress, one line steering back to the missing piece.
+        # (Guard: a bare plan answer — "SG" / "3" — also classifies
+        # as unknown, but it IS the plan piece; a name answer sets
+        # plan_fresh and completes the plan too. Both must fall
+        # through to the bare-plan block below, never the fallback.)
+        if ctx.get("awaiting_slip") and months and server:
+            return ("reply_only",
+                    [f"{head}၊ {months} လ ({server}) ယူမယ်နော် — slip လေး "
+                     f"ပို့ပေးပါဗျ 🙏"],
+                    None)
+        if ctx.get("expecting") == "server":
+            return ("reply_only",
+                    [f"{head}၊ ဆာဗာလေး ရွေးပေးပါဗျ — SG / JP / TH 😊"],
+                    None)
+        if ctx.get("expecting") == "months":
+            return ("reply_only",
+                    [f"{head}၊ ဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ 😊"],
+                    None)
+        n = customer.get("fallback_count", 0)
+        customer["fallback_count"] = n + 1
+        variants = [
+            f"{head}၊ ဟမ်၊ သေချာ မကြားလိုက်ဘူးဗျ 😅 ကီးလေး ဝယ်ချင်တာလား၊ "
+            f"အစမ်းကီးလေး စမ်းကြည့်ချင်တာလား — ပြောပေးနော်။",
+            f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 ပြောတာ သေချာ မရှင်းလိုက်ဘူး — "
+            f"ကီးဝယ်ချင်ရင် 'ကီးဝယ်ချင်လို့' လို့ ရေးပေးနော်၊ အစမ်းသုံးချင်ရင် "
+            f"'အစမ်းကီး' လို့ ပြောပေးပါဗျ။",
+            f"{head}၊ အော်၊ နားမလည်လိုက်ဘူးဗျ 😊 ကီးလေး ဝယ်မလား၊ "
+            f"စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် သိချင်တာလေး မေးမလား — "
+            f"ပြောပြပေးပါဗျ။"]
+        return ("reply_only", [variants[n % len(variants)]], None)
     if intents in ({"unknown"}, {"ack"}):
         if fresh_months and not fresh_server:
             return ("ask_server",
@@ -1147,7 +1618,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                      + pick("ဘယ်နှစ်လယူမလဲနော်။", "ဘယ်နှစ်လယူမလဲ ပြောပေးပါဗျ။", "၁ လ၊ ၂ လ၊ ၃ လ — ဘယ်နှစ်လယူမလဲနော်။")],
                     None)
         if fresh_months and fresh_server \
-                and (text_months or text_server):
+                and (text_months or text_server or ctx.get("plan_fresh")):
             return ("ask_slip",
                     [f"{head}၊ {fresh_months} လ ({fresh_server}) ယူမယ်နော်။\n\n"
                      + pick("ငွေလွှဲပြီးရင် slip လေး ပို့ပေးပါဗျ — slip ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏",
@@ -1192,9 +1663,12 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
             None)
 
 
-def plan_key(customer, months, server):
-    """Compute the WOULD-BE key parameters (no panel call)."""
-    name = clean_tag_name(customer["name"])
+def plan_key(customer, months, server, user_id=None):
+    """Compute the WOULD-BE key parameters (no panel call). The key
+    goes under the GIVEN name when the customer named one (SBH II:
+    'KyawZaw SG 2 လစာ' -> KyawZaw), else under their own name."""
+    name = clean_tag_name(customer.get("key_name") or customer["name"],
+                          user_id)
     named, marz_exp, xui_exp = expiry_for(months)
     tag = f"{name}__{tag_date(named)}"
     total_gb, price = PLANS[months]
