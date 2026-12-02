@@ -147,3 +147,246 @@ class TestPlanKey(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- v1.1
+# Real phrases mined from the daily @KHP25 selling (Dec 1-2 dialogs +
+# daily logs). Anonymized: phrases only, no names / phones / txns.
+# A phrase that regresses here once broke a real customer conversation.
+
+
+def _kprsc_text(exp_ms, ts_ms=1796243206000,
+                tid="01009998887776665555"):
+    """Build a KPRSC QR text with a chosen expiry (epoch ms)."""
+    import base64
+    import json as _json
+    payload = {"v": "1.0", "exp": exp_ms, "tid": tid, "ts": ts_ms,
+               "typ": "D"}
+    b64 = base64.urlsafe_b64encode(
+        _json.dumps(payload).encode()).decode().rstrip("=")
+    return "KPRSC." + b64 + ".sig"
+
+
+class TestRealPhrases(unittest.TestCase):
+    """classify() must catch how real customers actually talk."""
+
+    def test_paid_claim_variants(self):
+        for t in ("ပို့ထားပြီးပြီလေ", "ပို့ထားပြီးပြီလို့",
+                  "ပို့ထားပြီ", "လွှဲထားပြီ", "လွှဲထားတယ်",
+                  "ငွေလွှဲပြီးပါပြီနော်", "ပို့ပြီးပါပြီ"):
+            self.assertIn("paid_claim", core.classify(t), t)
+
+    def test_how_long_phrases(self):
+        for t in ("ဘယ်လောက်ကြာမလဲ", "ကြာလိုက်တာ", "ကြာတယ်",
+                  "ဘယ်တော့ရမလဲ", "ကြာနေပြီ"):
+            self.assertIn("how_long", core.classify(t), t)
+
+    def test_buy_phrases(self):
+        for t in ("ထပ်ဝယ်ချင်လို့ပါရှင်", "Key ဝယ်ချင်လို့ပ့ါ",
+                  "Key က ဒီနေ့ကုန်တာဆိုတော့ ထပ်ဝယ်ချင်လို့ပါရှင်",
+                  "hi keyဝယ်ချင်လို့ပါ"):
+            self.assertIn("buy", core.classify(t), t)
+
+    def test_not_received_phrases(self):
+        for t in ("မရသေးဘူးလားနော် 😅", "ကီးမရသေးဘူးနော်",
+                  "Key လဲလေးမရသေးလို့ပါဗျ", "Key မရသေးဘူးလား"):
+            self.assertIn("key_not_received", core.classify(t), t)
+
+    def test_not_working_phrases(self):
+        for t in ("ချိတ်မရဘူး", "ချိတ်မရဘူးဗျ",
+                  "ချိတ်မရတော့လို့", "ကိနော်ဝယ်ထားတဲ့ကီကမရတာ"):
+            self.assertIn("not_working", core.classify(t), t)
+
+    def test_complaint_phrases(self):
+        for t in ("မင်းဟာက အဆင်မပြေပါဘူးကွာ", "လီးပဲ", "ငါလိုးမ"):
+            self.assertIn("complaint", core.classify(t), t)
+        # A slow-reply complaint is a "how long" question first —
+        # decide() answers it with an apology, not the price list.
+        self.assertIn("how_long",
+                      core.classify("ကြာလိုက်တာ စာပြန်တာကလည်း"))
+
+    def test_works_ok_phrases(self):
+        for t in ("အဆင်ပြေသွားပြီ", "အိုခေ သုံးလို့ရတယ်",
+                  "သုံးလို့ရတယ်"):
+            self.assertIn("works_ok", core.classify(t), t)
+        # ... but NOT the negative form.
+        self.assertNotIn("works_ok", core.classify("အဆင်မပြေဘူး"))
+
+    def test_multi_device_question(self):
+        self.assertIn("multi_device",
+                      core.classify("ဖုန်း ၂ လုံးမှာသုံးလို့ရလား"))
+
+    def test_months_from_lasa(self):
+        self.assertEqual(core.detect_months("၁လစာပါ"), 1)
+        self.assertEqual(core.detect_months("3 လစာ"), 3)
+
+    def test_bare_server_word_is_unknown(self):
+        # A bare "JP" carries no intent of its own — the flow state
+        # (expecting) decides what it means.
+        self.assertEqual(core.classify("JP"), {"unknown"})
+        self.assertEqual(core.classify("TH"), {"unknown"})
+
+
+class TestHowLongDecide(unittest.TestCase):
+    def test_checking_slip_gets_checking_line_not_prices(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"how_long", "price"}, None, None, None,
+            {"checking_slip": True})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("စစ်နေတုန်း", replies[0])
+        self.assertNotIn("၄,၀၀၀", replies[0])
+
+    def test_awaiting_slip_gets_instant_issue_promise(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"how_long"}, None, None, None,
+            {"awaiting_slip": True})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("ချက်ချင်း", replies[0])
+
+    def test_no_flow_gets_apology_not_prices(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"how_long", "price"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("တောင်းပန်ပါတယ်", replies[0])
+        self.assertNotIn("၄,၀၀၀", replies[0])
+
+    def test_price_while_plan_active_keeps_plan(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"price"}, 2, "SG", None, {"awaiting_slip": True})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("၄,၀၀၀", replies[0])
+        self.assertIn("ချက်ချင်း", replies[0])
+        self.assertNotIn("ဘယ်ကီးယူမလဲ", replies[0])
+
+
+class TestFlowDecide(unittest.TestCase):
+    def test_unknown_with_stored_plan_never_reasks_slip(self):
+        cust = {"name": "Test", "form": None}
+        action, _r, _p = core.decide(cust, {"unknown"}, 2, "SG",
+                                     None, {})
+        self.assertNotEqual(action, "ask_slip")
+
+    def test_bare_server_answer_to_expecting_asks_slip_once(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _p = core.decide(
+            cust, {"unknown"}, 2, "SG", None,
+            {"expecting": "server", "text_server": "SG"})
+        self.assertEqual(action, "ask_slip")
+        self.assertIn("2 လ (SG)", replies[0])
+
+    def test_paid_claim_without_slip_never_issues(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _p = core.decide(
+            cust, {"paid_claim"}, 2, "SG", None, {})
+        self.assertNotEqual(action, "issue")
+        self.assertIn("slip ပုံ", replies[0])
+
+    def test_paid_claim_with_verified_slip_issues(self):
+        cust = {"name": "Test", "form": None}
+        action, _r, hint = core.decide(
+            cust, {"paid_claim"}, 2, "SG", None,
+            {"slip_verified": True})
+        self.assertEqual(action, "issue")
+        self.assertEqual(hint, (2, "SG"))
+
+    def test_buy_same_plan_while_awaiting_is_nudge_only(self):
+        cust = {"name": "Test", "form": None, "months": 2,
+                "server": "SG"}
+        action, replies, _p = core.decide(
+            cust, {"buy"}, 2, "SG", None, {"awaiting_slip": True})
+        self.assertEqual(action, "reply_only")
+        self.assertEqual(replies, ["slip လေး ပို့ပေးနော် 🙏"])
+
+    def test_works_ok_reply(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _p = core.decide(
+            cust, {"works_ok"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("ဝမ်းသာ", replies[0])
+
+    def test_multi_device_reply(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _p = core.decide(
+            cust, {"multi_device"}, None, None, None, {})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("ဖုန်း ၂ လုံး", replies[0])
+
+
+class TestQrExpiry(unittest.TestCase):
+    def test_valid_qr_not_expired(self):
+        # Real Hein Htet payload: exp 02/01/2027.
+        r = core.ocr_slip(SLIP)
+        self.assertFalse(r.get("qr_expired"))
+        self.assertEqual(r.get("qr_exp_date"), "02/01/2027")
+
+    def test_expired_qr_rejected(self):
+        past = _kprsc_text(1762000000000)  # 01/11/2025
+        expired, date = core.qr_expired(past)
+        self.assertTrue(expired)
+        self.assertEqual(date, "01/11/2025")
+
+    def test_future_qr_passes(self):
+        future = _kprsc_text(1798825006948)  # 02/01/2027
+        expired, date = core.qr_expired(future)
+        self.assertFalse(expired)
+        self.assertEqual(date, "02/01/2027")
+
+    def test_non_kprsc_has_no_expiry(self):
+        expired, date = core.qr_expired("https://example.com/x")
+        self.assertFalse(expired)
+        self.assertIsNone(date)
+
+
+class TestLearningLogs(unittest.TestCase):
+    def test_scrub_removes_phones_txns_links(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            core.log_unknown_phrase(
+                "ဟလို 09763423467 နဲ့ 01004354071013373137 "
+                "ss://abc@host:1080#x", d)
+            lines = open(os.path.join(
+                d, "unknown_phrases.jsonl"), encoding="utf-8").read()
+        self.assertNotIn("09763423467", lines)
+        self.assertNotIn("01004354071013373137", lines)
+        self.assertNotIn("ss://", lines)
+        self.assertIn("[number]", lines)
+        self.assertIn("[link]", lines)
+
+    def test_unknown_log_caps_at_500(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(505):
+                core.log_unknown_phrase(f"phrase {i}", d)
+            lines = open(os.path.join(
+                d, "unknown_phrases.jsonl"), encoding="utf-8").readlines()
+        self.assertEqual(len(lines), 500)
+        self.assertIn("phrase 504", lines[-1])
+        self.assertNotIn("phrase 0\n", "".join(lines))
+
+    def test_escalation_log_and_counts(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            core.log_escalation("QR နံပါတ် မကိုက်", "approved", d)
+            core.log_escalation("OCR not confident", "rejected", d)
+            core.log_escalation("OCR not confident", "approved", d)
+            today = datetime.datetime.now(
+                core.MM).strftime("%d/%m/%Y")
+            self.assertEqual(
+                core.count_escalations_today(d, today), (2, 1))
+            self.assertEqual(
+                core.count_escalations_today(d, "01/01/2000"), (0, 0))
+
+    def test_read_new_unknowns_since(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            t0 = datetime.datetime(2026, 12, 3, 10, 0, tzinfo=core.MM)
+            t1 = datetime.datetime(2026, 12, 3, 22, 0, tzinfo=core.MM)
+            core.log_unknown_phrase("old one", d, now_dt=t0)
+            core.log_unknown_phrase("new one", d, now_dt=t1)
+            since = int(t0.timestamp() * 1000)
+            self.assertEqual(core.read_new_unknowns(d, since),
+                             ["new one"])

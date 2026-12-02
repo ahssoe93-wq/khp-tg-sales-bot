@@ -69,6 +69,9 @@ def dry_run():
         payload = _qr_payload(r.get("qr_text"))
         check("KPRSC tid 01004354071013373137",
               payload and payload.get("tid") == "01004354071013373137")
+        check("QR not expired (exp 02/01/2027)",
+              r.get("qr_expired") is False
+              and r.get("qr_exp_date") == "02/01/2027")
         st = state_mod.load()
         check("reuse check hits used txn",
               "01004354071013373137" in used_txns(st))

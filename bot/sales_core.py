@@ -229,7 +229,43 @@ def ocr_slip(path):
                 out["confident"] = False
         except ValueError:
             pass
+    # ---- QR expiry check (Slip Checker rule, user order 2026-12-03) ----
+    # A QR whose exp passed is a dead receipt — an old slip re-sent
+    # long after payment. Never auto-issue on it.
+    out["qr_exp_ms"] = None
+    out["qr_exp_date"] = None
+    out["qr_expired"] = False
+    expired, exp_date = qr_expired(qr_text)
+    if exp_date:
+        out["qr_exp_date"] = exp_date
+        payload = _qr_payload(qr_text)
+        if payload and payload.get("exp"):
+            try:
+                out["qr_exp_ms"] = int(payload["exp"])
+            except (ValueError, TypeError):
+                pass
+    if expired:
+        out["qr_expired"] = True
+        out["confident"] = False
     return out
+
+
+def qr_expired(qr_text, now_dt=None):
+    """(expired, exp_date_str) for a KPRSC QR's exp field — the Slip
+    Checker rule ported into the bot: a QR whose expiry passed is a
+    dead receipt, never a payment. (False, None) when the QR has no
+    exp field (not a KPRSC QR)."""
+    payload = _qr_payload(qr_text)
+    if not payload or not payload.get("exp"):
+        return False, None
+    try:
+        exp_ms = int(payload["exp"])
+    except (ValueError, TypeError):
+        return False, None
+    exp_date = datetime.datetime.fromtimestamp(
+        exp_ms / 1000, tz=MM).strftime("%d/%m/%Y")
+    now = now_dt or now_mm()
+    return exp_ms < int(now.timestamp() * 1000), exp_date
 
 
 def _qr_payload(qr_text):
@@ -281,6 +317,112 @@ def record_used_txn(txn, info=None):
             os.replace(tmp, USED_TXNS_PATH)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- learning logs
+# Continuous learning (user order 2026-12-03): the bot logs what it
+# could NOT handle, so the daily teaching job can learn from real
+# experience. Logs are TEXT ONLY and anonymized — no names, user ids,
+# phone/txn numbers or photos. A failed write must NEVER break a
+# customer reply, so every helper swallows its own errors. Nothing
+# here auto-updates the bot's replies; teaching happens repo-side.
+_UNKNOWN_MAX = 500
+_ESCALATION_MAX = 1000
+
+
+def _scrub_text(text):
+    """Strip anything identifying from a log line: URLs (incl. ss://
+    key links) and digit runs of 7+ (phone numbers, txn numbers)."""
+    t = text or ""
+    t = re.sub(r"\S+://\S+", "[link]", t)
+    t = re.sub(r"\d{7,}", "[number]", t)
+    return t.strip()
+
+
+def _append_jsonl(path, obj, max_lines):
+    """Append one JSON object per line, keeping only the newest
+    max_lines. Crash-proof: returns False instead of raising."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        lines = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.readlines()
+        lines.append(json.dumps(obj, ensure_ascii=False) + "\n")
+        lines = lines[-max_lines:]
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def log_unknown_phrase(text, data_dir, now_dt=None):
+    """Log one customer message classify() could not handle."""
+    scrubbed = _scrub_text(text)
+    if not scrubbed:
+        return False
+    now = now_dt or now_mm()
+    return _append_jsonl(
+        os.path.join(data_dir, "unknown_phrases.jsonl"),
+        {"text": scrubbed, "at": now.strftime("%d/%m/%Y %H:%M"),
+         "at_ms": int(now.timestamp() * 1000)},
+        _UNKNOWN_MAX)
+
+
+def log_escalation(reason, decision, data_dir, now_dt=None):
+    """Log one escalation outcome: decision is 'approved' (/ok) or
+    'rejected' (/no). No slip data — reason only, scrubbed."""
+    now = now_dt or now_mm()
+    return _append_jsonl(
+        os.path.join(data_dir, "escalations.jsonl"),
+        {"reason": _scrub_text(reason), "decision": decision,
+         "at": now.strftime("%d/%m/%Y %H:%M"),
+         "at_ms": int(now.timestamp() * 1000)},
+        _ESCALATION_MAX)
+
+
+def read_new_unknowns(data_dir, since_ms, limit=20):
+    """Unknown phrases logged after since_ms (epoch ms), oldest first,
+    capped at limit — the daily digest's input."""
+    path = os.path.join(data_dir, "unknown_phrases.jsonl")
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                if e.get("at_ms", 0) > since_ms and e.get("text"):
+                    out.append(e["text"])
+    except Exception:
+        pass
+    return out[-limit:]
+
+
+def count_escalations_today(data_dir, today_ddmmyyyy):
+    """(approved, rejected) escalation decisions dated today
+    (today_ddmmyyyy = 'DD/MM/YYYY' in Myanmar time)."""
+    path = os.path.join(data_dir, "escalations.jsonl")
+    approved = rejected = 0
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                if (e.get("at") or "").startswith(today_ddmmyyyy):
+                    if e.get("decision") == "approved":
+                        approved += 1
+                    elif e.get("decision") == "rejected":
+                        rejected += 1
+    except Exception:
+        pass
+    return approved, rejected
 
 
 def slip_txns(ocr):
@@ -496,14 +638,22 @@ def classify(text, has_photo=False):
     if has(t, "စမ်းသုံး", "trial", "အခမဲ့", "free", "စမ်းကြည့်",
            "အစမ်းသုံး"):
         out.add("trial")
-    if has(t, "ဝယ်မယ်", "ဝယ်ချင်တယ်", "ယူမယ်", "ယူပါမယ်", "ယူပါ",
-           "လိုချင်တယ်", "buy",
-           "ဝယ်လို့ရ", "ဝယ်မို့"):
+    if has(t, "ဝယ်မယ်", "ဝယ်ချင်တယ်", "ဝယ်ချင်လို့", "ထပ်ဝယ်", "ယူမယ်",
+           "ယူပါမယ်", "ယူပါ", "လိုချင်တယ်", "buy", "ဝယ်လို့ရ", "ဝယ်မို့",
+           "ဝယ်မလို့", "သက်တမ်းကုန်", "ကုန်တော့", "ကုန်တာ"):
         out.add("buy")
     if has(t, "ဈေး", "စျေး", "price", "ဘယ်လောက်"):
         out.add("price")
+    # "How long?" — checked BEFORE price in decide(), because
+    # "ဘယ်လောက်ကြာမလဲ" contains "ဘယ်လောက်" and must never return
+    # the price list mid-flow (live-test bug 2026-12-03).
+    if has(t, "ဘယ်လောက်ကြာ", "ကြာလိုက်တာ", "ကြာတယ်", "ဘယ်တော့ရ",
+           "ကြာနေတယ်", "ကြာနေပြီ", "ဘယ်လောက်စောင့်"):
+        out.add("how_long")
     if has(t, "လွှဲပြီးပြီ", "ပို့ပြီးပြီ", "ပေးပြီးပြီ", "paid",
-           "လွှဲပြီး", "လွဲထားတယ်", "လွှဲထားပါ", "လွှဲလိုက်ပြီ"):
+           "လွှဲပြီး", "လွဲထားတယ်", "လွှဲထားပါ", "လွှဲလိုက်ပြီ",
+           "ပို့ထား", "လွှဲထား", "လွဲထား", "လွှဲပြီးပါ", "ပို့ပြီးပါ",
+           "ပေးပြီးပါ"):
         out.add("paid_claim")
     if has(t, "လွှဲမယ်", "ပေးမယ်", "မနက်ဖြန်", "ညနေ", "pay tomorrow",
            "will pay"):
@@ -511,8 +661,19 @@ def classify(text, has_photo=False):
     if has(t, "အကြွေး", "အကြွေးနဲ့", "credit", "ချေးပေး", "ခေတ္တယူ"):
         out.add("credit")
     if has(t, "နောက်ကျ", "နောက်ကျတယ်", "စိတ်ပျက်", "မပြန်ဘူး",
-           "မဖတ်ဘူး", "မဖြေဘူး", "စောင့်နေရ"):
+           "မဖတ်ဘူး", "မဖြေဘူး", "စောင့်နေရ", "လီး", "လိုးမ",
+           "အဆင်မပြေ"):
         out.add("complaint")
+    # "It works now" — a customer confirming the key connects. Must
+    # NOT match "အဆင်မပြေ" (guarded by the မပြေ check).
+    if "မပြေ" not in t and has(t, "အဆင်ပြေတယ်", "အဆင်ပြေသွားပြီ",
+                                "သုံးလို့ရတယ်", "ရသွားပြီ", "ချိတ်ရပြီ",
+                                "ချိတ်သွားပြီ", "သုံးရပြီ"):
+        out.add("works_ok")
+    # One key on two phones? (real question from Soe Tint 2026-11-22)
+    if has(t, "ဖုန်း ၂ လုံး", "ဖုန်း 2 လုံး", "ဖုန်းနှစ်လုံး",
+           "ဖုန်း နှစ်လုံး", "ဖုန်းဘယ်နှစ်လုံး", "ဖုန်း ဘယ်နှစ်လုံး"):
+        out.add("multi_device")
     if has(t, "kpay", "wave", "ငွေလွှဲ", "ဘယ်လိုပေး", "how to pay",
            "payment", "slip"):
         out.add("pay_how")
@@ -713,6 +874,18 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("reply_only",
                 [f"{head}၊ Outline app ထဲမှာ ကီးလေးကို နှိပ်ကြည့်ရင် "
                  f"သုံးထားတဲ့ GB လေး မြင်ရပါတယ်ဗျ 😊"], None)
+    if "multi_device" in intents:
+        return ("reply_only",
+                [f"{head}၊ ရပါတယ်ဗျ 😊 ကီးတစ်ခုကို ဖုန်း ၂ လုံးမှာပါ "
+                 f"သုံးလို့ရပါတယ်နော် — ဒါပေမယ့် GB က တစ်ကီးတည်းက "
+                 f"မျှသုံးတာဖြစ်လို့ ၂ လုံး သုံးရင် GB မြန်မြန်ကုန်နိုင်ပါတယ်နော်။"],
+                None)
+    if "works_ok" in intents:
+        return ("reply_only",
+                [pick(f"{head}၊ ဝမ်းသာပါတယ်ဗျ 😊 သုံးလို့ အဆင်ပြေရင် "
+                      f"ကောင်းပါပြီနော် — တစ်ခုခု လိုအပ်ရင် ပြောပေးပါဗျ 🙏",
+                      f"{head}၊ အဆင်ပြေသွားပြီဆိုတော့ ဝမ်းသာပါတယ်ဗျ 😊 "
+                      f"လိုအပ်တာ ရှိရင် အချိန်မရွေး ပြောပေးနော် 🙏")], None)
     if "swap_ask" in intents:
         if server:
             return "swap_issue", [], (eff_months, server)
@@ -768,9 +941,17 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                     None)
         return "issue", [], (slip_amount_months, server)
     if "paid_claim" in intents:
-        # Hisoka rule: server + transferred already stated -> just issue.
-        if server:
+        # NEVER issue on a text claim alone: a key is issued only
+        # against a VERIFIED slip photo (held in verified_slip, set by
+        # on_photo). A bare "လွှဲပြီးပြီ" with a plan but no slip
+        # photo gets asked for the photo instead.
+        if server and ctx.get("slip_verified"):
             return "issue", [], (eff_months or 1, server)
+        if server:
+            return ("reply_only",
+                    [f"{head}၊ ငွေလွှဲပြီးပြီဆိုတာ သိပါပြီဗျ ✅\n\n"
+                     f"slip ပုံ မရောက်သေးဘူးဗျ — ပုံလေး ထပ်ပို့ပေးပါလား 🙏"],
+                    None)
         return ("ask_server",
                 [f"{head}၊ ငွေလွှဲပြီးပြီဆိုတာ သိပါပြီဗျ ✅ ဘယ်ဆာဗာ "
                  f"ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။"], None)
@@ -800,6 +981,12 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                       f"ကီးလေးကို စစ်ပေးနေပါပြီဗျ၊ ခဏလေးပဲ စောင့်ပေးနော်။\n\n"
                       f"အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်နော်။")], None)
     if "buy" in intents:
+        # Same plan repeated while a slip is already awaited: never
+        # re-send the full plan prompt — one short nudge only.
+        if ctx.get("awaiting_slip") and eff_months and server \
+                and eff_months == customer.get("months") \
+                and server == customer.get("server"):
+            return ("reply_only", ["slip လေး ပို့ပေးနော် 🙏"], None)
         if not eff_months:
             return ("ask_months",
                     [f"{head} 😊\n{price_short()}\n\n"
@@ -832,7 +1019,30 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if "pay_promise" in intents:
         return ("reply_only",
                 [f"{head}၊ ရပါတယ်နော်။ လွှဲပေးလိုက်ပါနော် 🙏"], None)
+    if "how_long" in intents:
+        # Checked BEFORE price: "ဘယ်လောက်ကြာမလဲ" contains "ဘယ်လောက်"
+        # and must never answer with the price list mid-flow.
+        if ctx.get("checking_slip"):
+            return ("reply_only", ["စစ်နေတုန်းဗျ၊ ခနလေးဗျ 🙏"], None)
+        if ctx.get("awaiting_slip"):
+            return ("reply_only",
+                    ["slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏"],
+                    None)
+        return ("reply_only",
+                [pick(f"{head}၊ စောင့်ခိုင်းမိလို့ တောင်းပန်ပါတယ်နော် 🙏\n\n"
+                      f"ကီးလေး စစ်ပေးနေပါပြီဗျ၊ ခဏလေးစောင့်ပေးနော်။",
+                      f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 စောင့်နေရတာ အားနာပါတယ်နော်။\n\n"
+                      f"ခဏလေးပဲ စောင့်ပေးနော်၊ အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်ဗျ။")],
+                None)
     if "price" in intents:
+        # A plan already in progress: answer prices in one short line
+        # and KEEP the plan — never reset the flow with a fresh
+        # server question.
+        if ctx.get("awaiting_slip") or ctx.get("checking_slip"):
+            return ("reply_only",
+                    [f"{head} 😊\n{price_short()}\n\n"
+                     f"slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏"],
+                    None)
         return ("reply_only",
                 [f"{head} 😊\n{price_short()}\n\n"
                  + pick("SG ကီးလား JP ကီးလား TH ကီးလား။ ဘယ်ကီးယူမလဲနော်။", "SG ကီးလား၊ JP ကီးလား၊ TH ကီးလား — ဘယ်ကီးလေး ယူမလဲနော်။", "ဘယ်ကီးလေး ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။")],
@@ -857,8 +1067,26 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                 [pick(f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 တစ်ခုခု လိုအပ်ရင် ပြောပေးပါနော်။",
                       f"{head}၊ ဟုတ်ကဲ့ပါ 😊 လိုအပ်တာ ရှိရင် ပြောပေးနော်။",
                       f"{head}၊ ရပါတယ်ဗျ 😊 တစ်ခုခု လိုရင် ပြောပေးပါနော်။")], None)
-    if intents == {"unknown"} and months and server:
-        # Bare plan answer to our ask_months / ask_server question.
+    # Bare plan answer to our ask_months / ask_server question — ONLY
+    # when THIS message supplies the missing piece (ctx text_months /
+    # text_server) while we are expecting that answer. Stored months /
+    # server alone must NEVER re-trigger the plan prompt (live-test
+    # bug 2026-12-03: the prompt repeated 4x on later texts).
+    if intents == {"unknown"} and ctx.get("expecting") == "months" \
+            and months and not server:
+        return ("ask_server",
+                [f"{head}၊ {months} လ ယူမယ်နော်။\n\n"
+                 + pick("SG ကီးလား JP ကီးလား TH ကီးလား။ ဘယ်ကီးယူမလဲနော်။", "SG ကီးလား၊ JP ကီးလား၊ TH ကီးလား — ဘယ်ကီးလေး ယူမလဲနော်။", "ဘယ်ကီးလေး ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။")],
+                None)
+    if intents == {"unknown"} and ctx.get("expecting") == "server" \
+            and server and not months:
+        return ("ask_months",
+                [f"{head} 😊\n{price_short()}\n\n"
+                 + pick("ဘယ်နှစ်လယူမလဲနော်။", "ဘယ်နှစ်လယူမလဲ ပြောပေးပါဗျ။", "၁ လ၊ ၂ လ၊ ၃ လ — ဘယ်နှစ်လယူမလဲနော်။")],
+                None)
+    if intents == {"unknown"} and ctx.get("expecting") in ("server", "months") \
+            and months and server \
+            and (ctx.get("text_months") or ctx.get("text_server")):
         return ("ask_slip",
                 [f"{head}၊ {months} လ ({server}) ယူမယ်နော်။\n\n"
                  + pick("ငွေလွှဲပြီးရင် slip လေး ပို့ပေးပါဗျ — slip ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏",

@@ -26,9 +26,12 @@ from . import panels, state as state_mod
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
                      TRIAL_LINKS)
 from .sales_core import (MM, classify, classify_photo, clean_tag_name,
-                         decide, detect_months, detect_server, fmt_date_mm,
-                         fmt_time_mm, myanmar_digits, now_mm, ocr_slip,
-                         plan_key, record_used_txn, slip_txns, swap_thank_you,
+                         count_escalations_today, decide, detect_months,
+                         detect_server, fmt_date_mm,
+                         fmt_time_mm, log_escalation, log_unknown_phrase,
+                         myanmar_digits, now_mm, ocr_slip,
+                         plan_key, read_new_unknowns, record_used_txn,
+                         slip_txns, swap_thank_you,
                          thank_you, credit_thank_you, server_down_message,
                          server_fixed_message, used_txns)
 
@@ -61,9 +64,9 @@ WELCOME = ("မင်္ဂလာပါဗျ 😊\n\n"
            "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
            "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။\n\n"
            "အစမ်းကီးလေးတွေ အရင်စမ်းကြည့်လို့ရပါတယ်ဗျ 👇\n\n"
-           "SG 🇸🇬\n{sg}\n\n"
-           "JP 🇯🇵\n{jp}\n\n"
-           "TH 🇹🇭\n{th}\n\n"
+           "SG 🇸🇬\n<pre>{sg}</pre>\n\n"
+           "JP 🇯🇵\n<pre>{jp}</pre>\n\n"
+           "TH 🇹🇭\n<pre>{th}</pre>\n\n"
            "စမ်းပြီးရင် ဘယ်ဆာဗာ ကောင်းလဲ ပြောပေးပါဗျ — "
            "ဝယ်ယူလိုရင် အောက်က ခလုတ်လေးတွေ နှိပ်လို့ရပါတယ်ဗျ 😊")
 
@@ -103,10 +106,26 @@ def _strip_head(text):
     return text[2:] if text.startswith("၊ ") else text
 
 
-async def _send(update, context, text, reply_markup=None):
+async def _send(update, context, text, reply_markup=None, parse_mode=None):
     text = _strip_head(text)
     await context.bot.send_message(chat_id=update.effective_chat.id,
-                                   text=text, reply_markup=reply_markup)
+                                   text=text, reply_markup=reply_markup,
+                                   parse_mode=parse_mode)
+
+
+PASTE_LINE = "ကူးပြီး Outline app ထဲ paste လုပ်ပါဗျ 🙏"
+
+
+async def _send_key(context, chat_id, link):
+    """Send a key as a one-tap-copy code block plus the paste
+    instruction. Telegram does NOT hand ss:// links to Outline, so a
+    plain link cannot be tapped open — the customer copies it from
+    the code block and pastes it into the Outline app. Returns the
+    sent message (for pinning)."""
+    return await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"<pre>{link}</pre>\n\n{PASTE_LINE}",
+        parse_mode="HTML")
 
 
 # ---------------------------------------------------------------- buy flow
@@ -123,6 +142,10 @@ async def _issue_flow(update, context, st, user, customer, months, server,
             plan["slip_txn"] = sorted(qr)[0]
         elif oc:
             plan["slip_txn"] = sorted(oc)[0]
+        elif slip_ocr.get("txn"):
+            # Held verified slip (photo arrived earlier, server named
+            # later): the txn was stored with it.
+            plan["slip_txn"] = slip_ocr["txn"]
     # One payment = one key: re-check the txn right before issuing.
     txn = plan.get("slip_txn")
     if txn and txn in used_txns(st):
@@ -146,14 +169,18 @@ async def _issue_flow(update, context, st, user, customer, months, server,
                         f"ISSUE FAILED {plan['tag']}: {err}",
                         slip_ocr=slip_ocr)
         return False
-    key_msg = await context.bot.send_message(
-        chat_id=update.effective_chat.id, text=link)
+    key_msg = await _send_key(context, update.effective_chat.id, link)
     try:
         await context.bot.pin_chat_message(
             chat_id=update.effective_chat.id, message_id=key_msg.message_id,
             disable_notification=True)
     except Exception:
         pass
+    # Key issued — the buy flow is over; clear the flow flags so no
+    # later text re-triggers the plan prompt (v1.1 loop fix).
+    for k in ("awaiting_slip", "checking_slip", "verified_slip",
+              "expecting", "pending_qr_tid"):
+        customer.pop(k, None)
     if is_credit:
         await _send(update, context, credit_thank_you(
             customer.get("form"), server, months, plan["named"],
@@ -337,8 +364,7 @@ async def _do_change(update, context, st, user, customer, target_server):
         await _escalate(update, context, st, user, customer,
                         f"SWAP FAILED {tag} -> {target_server}: {err}")
         return
-    key_msg = await context.bot.send_message(
-        chat_id=update.effective_chat.id, text=link)
+    key_msg = await _send_key(context, update.effective_chat.id, link)
     try:
         await context.bot.pin_chat_message(
             chat_id=update.effective_chat.id, message_id=key_msg.message_id,
@@ -405,9 +431,23 @@ async def cmd_start(update, context):
     user = update.effective_user
     customer = _customer(st, user)
     state_mod.save(st)
+    # Trial links ride in <pre> blocks (HTML) so Telegram shows a
+    # one-tap copy button per key — tapping an ss:// link does NOT
+    # open it in Outline, so every key the bot sends goes in a code
+    # block (see _issue_flow / _do_change) with a paste instruction.
     await _send(update, context, WELCOME.format(
         sg=TRIAL_LINKS["SG"], jp=TRIAL_LINKS["JP"], th=TRIAL_LINKS["TH"]),
-        reply_markup=MAIN_MENU)
+        reply_markup=MAIN_MENU, parse_mode="HTML")
+
+
+def _clear_flow(st, user_id):
+    """Clear one customer's buy-flow flags (issue done, or the owner
+    resolved the escalation with /ok or /no)."""
+    rec = st.get("customers", {}).get(str(user_id))
+    if rec:
+        for k in ("awaiting_slip", "checking_slip", "verified_slip",
+                  "expecting", "pending_qr_tid"):
+            rec.pop(k, None)
 
 
 async def cmd_help(update, context):
@@ -517,6 +557,9 @@ async def cmd_ok(update, context):
     if not p:
         await _send(update, context, f"Slip #{pid} မတွေ့ဘူးဗျ။")
         return
+    # Owner approved — log the decision for the teaching job.
+    log_escalation(p.get("reason", ""), "approved",
+                   os.path.dirname(state_mod.STATE_PATH))
     customer = {"name": p.get("name", "Customer"),
                 "form": _customer(st, type("U", (), {
                     "id": p["user_id"], "first_name": p.get("name", ""),
@@ -531,6 +574,7 @@ async def cmd_ok(update, context):
     if ok:
         st["pending_slips"] = [x for x in st["pending_slips"]
                                if x["id"] != pid]
+        _clear_flow(st, p["user_id"])
         state_mod.save(st)
         await _send(update, context, f"✅ Slip #{pid} — ကီးထုတ်ပေးလိုက်ပြီဗျ။")
     else:
@@ -554,8 +598,12 @@ async def cmd_no(update, context):
     if not p:
         await _send(update, context, f"Slip #{pid} မတွေ့ဘူးဗျ။")
         return
+    # Owner rejected — log the decision for the teaching job.
+    log_escalation(p.get("reason", ""), "rejected",
+                   os.path.dirname(state_mod.STATE_PATH))
     st["pending_slips"] = [x for x in st["pending_slips"]
                            if x["id"] != pid]
+    _clear_flow(st, p["user_id"])
     state_mod.save(st)
     try:
         await context.bot.send_message(
@@ -666,6 +714,8 @@ async def on_callback(update, context):
     customer = _customer(st, user)
     data = query.data or ""
     if data == "menu:buy":
+        customer["expecting"] = "months"
+        state_mod.save(st)
         await query.edit_message_text(
             "ကီးဝယ်မယ်နော် 😊\n\n" + _price_text() +
             "\n\nဘယ်နှစ်လယူမလဲနော် — ရွေးပေးပါဗျ 👇",
@@ -685,6 +735,7 @@ async def on_callback(update, context):
     elif data.startswith("buy:m:"):
         months = int(data.split(":")[2])
         customer["months"] = months
+        customer["expecting"] = "server"
         state_mod.save(st)
         await query.edit_message_text(
             f"{months} လ ယူမယ်နော် 😊\n\nဘယ်ဆာဗာလေး ယူမလဲနော် — "
@@ -693,6 +744,11 @@ async def on_callback(update, context):
         server = data.split(":")[2]
         customer["server"] = server
         months = customer.get("months") or 1
+        # Plan chosen — the ask_slip prompt goes out now, so the
+        # customer is awaiting a slip (v1.1 flow state).
+        customer["awaiting_slip"] = True
+        customer["checking_slip"] = False
+        customer.pop("expecting", None)
         state_mod.save(st)
         await query.edit_message_text(
             f"{months} လ ({server}) ယူမယ်နော် 😊\n\n"
@@ -772,14 +828,71 @@ async def on_text(update, context):
     if "change_key" in intents:
         await _start_change(update, context, st, user, customer)
         return
-    months = detect_months(text) or customer.get("months")
-    server = detect_server(text) or customer.get("server")
+    text_months = detect_months(text)
+    text_server = detect_server(text)
+    months = text_months or customer.get("months")
+    server = text_server or customer.get("server")
     if months:
         customer["months"] = months
     if server:
         customer["server"] = server
+    # A verified slip is held and the server is now known -> issue at
+    # once (the Hisoka case: slip first, server named later). This
+    # comes BEFORE the awaiting_slip block: a "JP" answer to our
+    # server question is an answer, not small talk.
+    if customer.get("verified_slip") and server:
+        held = customer["verified_slip"]
+        ocr = held.get("ocr") or {}
+        m = months or (AMOUNT_TO_MONTHS.get(ocr.get("amount_ks"))
+                       if ocr.get("amount_ks") in AMOUNT_TO_MONTHS
+                       else None)
+        if m:
+            customer.pop("verified_slip")
+            customer.pop("awaiting_slip", None)
+            customer.pop("checking_slip", None)
+            customer.pop("expecting", None)
+            await _issue_flow(update, context, st, user, customer, m,
+                              server, slip_ocr=ocr)
+            state_mod.save(st)
+            return
+    # ---- Flow state FIRST (v1.1 loop fix) ----
+    # A slip photo is being verified (or sits with the owner): ANY
+    # plain text gets ONE short line only — never the plan prompt,
+    # never the price list.
+    if customer.get("checking_slip"):
+        await _send(update, context, "စစ်နေတုန်းဗျ၊ ခနလေးဗျ 🙏")
+        state_mod.save(st)
+        return
+    # A plan is chosen and a slip is awaited: acks / small talk get a
+    # one-line nudge, a paid claim gets asked for the photo, a
+    # "how long" gets the instant-issue promise. The full plan prompt
+    # is NEVER re-sent here.
+    if customer.get("awaiting_slip"):
+        if "paid_claim" in intents:
+            await _send(update, context,
+                        "slip ပုံ မရောက်သေးဘူးဗျ — "
+                        "ပုံလေး ထပ်ပို့ပေးပါလား 🙏")
+            state_mod.save(st)
+            return
+        if "how_long" in intents:
+            await _send(update, context,
+                        "slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏")
+            state_mod.save(st)
+            return
+        if intents == {"unknown"} or "ack" in intents \
+                or "greeting" in intents:
+            await _send(update, context, "slip လေး ပို့ပေးနော် 🙏")
+            state_mod.save(st)
+            return
+        # price / a changed plan fall through to decide() — its buy
+        # guard and price guard keep the plan instead of re-asking.
     ctx = {"has_key": _has_key(st, user.id),
-           "trial_key": "trial" in intents or "TEST" in text.upper()}
+           "trial_key": "trial" in intents or "TEST" in text.upper(),
+           "awaiting_slip": bool(customer.get("awaiting_slip")),
+           "checking_slip": bool(customer.get("checking_slip")),
+           "slip_verified": bool(customer.get("verified_slip")),
+           "expecting": customer.get("expecting"),
+           "text_months": text_months, "text_server": text_server}
     action, replies, plan_hint = decide(
         customer, intents, months, server, None, ctx)
     if action == "issue":
@@ -814,6 +927,20 @@ async def on_text(update, context):
             await _send(update, context,
                         "ဘယ်နှစ်လယူမလဲနော် — ရွေးပေးပါဗျ 👇",
                         reply_markup=MONTHS_KB)
+    # Track what we just asked, so a bare "JP" / "3လ" answer is
+    # recognised once — and only once.
+    if action == "ask_slip":
+        customer["awaiting_slip"] = True
+        customer["checking_slip"] = False
+        customer.pop("expecting", None)
+    elif action == "ask_server":
+        customer["expecting"] = "server"
+    elif action == "ask_months":
+        customer["expecting"] = "months"
+    # Learning log (v1.1): an unhandled message is teaching material
+    # for the daily job — anonymized text only, crash-proof.
+    if intents == {"unknown"} and action != "ask_slip":
+        log_unknown_phrase(text, os.path.dirname(state_mod.STATE_PATH))
     state_mod.save(st)
 
 
@@ -859,54 +986,109 @@ async def on_photo(update, context):
         return
     ocr = await asyncio.to_thread(ocr_slip, path)
     kind = classify_photo(ocr)
+    # A photo arrived: verification is now in progress. Texts that
+    # arrive while this is set get the one-line checking reply.
+    customer["checking_slip"] = True
+    customer["awaiting_slip"] = False
+    customer.pop("verified_slip", None)
+    customer.pop("expecting", None)
     if kind == "screenshot":
         # An Outline-app screenshot, not a slip — troubleshoot.
+        customer["checking_slip"] = False
+        customer["awaiting_slip"] = bool(months and server)
         await _send(update, context,
                     "ဒါက app ရဲ့ screenshot လေးဖြစ်နေပါတယ်ဗျ 😊\n\n"
                     "slip (ငွေလွှဲပြေစာ) ပုံလေးကို ပို့ပေးပါဗျ 🙏")
+        state_mod.save(st)
         return
-    # ---- Fraud checks (all four) ----
+    # ---- Slip Checker gate (v1.1): ONE decisive pass ----
+    # QR decode (tid/ts/exp) -> tid vs printed number -> QR date vs
+    # printed date -> QR expiry -> txn reuse -> OCR amount/recipient.
+    # Everything passes -> issue at once, same handling. Any check
+    # fails -> the customer gets the EXACT reason in one short line
+    # plus what to send instead — never the open-ended "စစ်ဆေးနေပါတယ်"
+    # stall. Only a genuinely unclear slip is escalated to the owner.
     qr, oc = slip_txns(ocr)
     all_txns = qr | oc
+    # (1) Bare QR: a decodable QR but no printed amount / recipient /
+    # date. The QR payload carries NO amount, so it cannot verify a
+    # payment on its own — keep the tid for later matching and ask
+    # for the full slip photo. Never escalate silently.
+    if ocr.get("qr_text") and not ocr.get("amount_ks") \
+            and not ocr.get("recipient") and not ocr.get("date"):
+        tid = sorted(qr)[0] if qr else None
+        if tid:
+            customer["pending_qr_tid"] = tid
+        customer["checking_slip"] = False
+        customer["awaiting_slip"] = True
+        await _send(update, context,
+                    "QR လေး ရပါပြီဗျ — ဒါပေမယ့် ငွေပမာဏ ပါတဲ့ slip "
+                    "ပုံလေး လိုအပ်ပါတယ်ဗျ၊ slip ပုံအပြည့်လေး "
+                    "ပို့ပေးပါဗျ 🙏")
+        state_mod.save(st)
+        return
+    # (2) Expired QR — a dead receipt. Definitive reject.
+    if ocr.get("qr_expired"):
+        log.warning("slip rejected: expired QR (exp %s) user %s",
+                    ocr.get("qr_exp_date"), user.id)
+        customer["checking_slip"] = False
+        customer["awaiting_slip"] = True
+        await _send(update, context,
+                    "QR သက်တမ်းကုန်နေပါတယ်ဗျ — slip အသစ်လေး "
+                    "ပို့ပေးပါဗျ 🙏")
+        state_mod.save(st)
+        return
+    # (3) Reused txn — this slip already paid for a key. Definitive.
     reused = all_txns & used_txns(st)
     if reused:
         ocr["txn_reused"] = True
         ocr["confident"] = False
+        log.warning("slip rejected: reused txn user %s", user.id)
+        customer["checking_slip"] = False
+        customer["awaiting_slip"] = True
         await _send(update, context,
-                    "slip လေး လက်ခံရရှိပါပြီဗျ၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏\n\n"
-                    "စစ်ဆေးနေပါတယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ။")
-        await _escalate(update, context, st, user, customer,
-                        f"txn သုံးပြီးသား (အဟောင်း ပြန်ပို့?): "
-                        f"{sorted(reused)}", slip_ocr=ocr, photo_path=path)
+                    "ဒီ slip နံပါတ်လေးနဲ့ ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ — "
+                    "slip အသစ်လေး ပို့ပေးပါဗျ 🙏")
+        state_mod.save(st)
         return
+    # (4) QR txn mismatch — the QR's number differs from the printed
+    # one. Definitive: possible forgery.
     if ocr.get("qr_check") == "mismatch":
         ocr["confident"] = False
+        log.warning("slip rejected: QR txn mismatch user %s", user.id)
+        customer["checking_slip"] = False
+        customer["awaiting_slip"] = True
         await _send(update, context,
-                    "slip လေး လက်ခံရရှိပါပြီ၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏\n\n"
-                    "စစ်ဆေးနေပါတယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ။")
-        await _escalate(update, context, st, user, customer,
-                        "QR နံပါတ် မကိုက် — verify with vision",
-                        slip_ocr=ocr, photo_path=path)
+                    "QR နံပါတ် မကိုက်ဘူးဗျ — slip ပုံအပြည့်လေး "
+                    "ပြန်ပို့ပေးပါဗျ 🙏")
+        state_mod.save(st)
         return
+    # (5) QR date mismatch — the printed date was edited on an old
+    # genuine slip. Definitive.
     if ocr.get("qr_date_mismatch"):
         ocr["confident"] = False
+        log.warning("slip rejected: QR date mismatch user %s", user.id)
+        customer["checking_slip"] = False
+        customer["awaiting_slip"] = True
         await _send(update, context,
-                    "slip လေး လက်ခံရရှိပါပြီ၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏\n\n"
-                    "စစ်ဆေးနေပါတယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ။")
-        await _escalate(update, context, st, user, customer,
-                        "QR ရက်စွဲ မကိုက် (ရက်စွဲ ပြောင်းထားတာ?) — "
-                        "verify with vision",
-                        slip_ocr=ocr, photo_path=path)
+                    "QR ရက်စွဲနဲ့ ပုံပေါ်က ရက်စွဲ မကိုက်ဘူးဗျ — "
+                    "slip အသစ်လေး ပို့ပေးပါဗျ 🙏")
+        state_mod.save(st)
         return
+    # (6) Genuinely unclear (blurry / unreadable, no fraud signal) —
+    # the ONLY case escalated to the owner, and the customer still
+    # gets a clear "checking + what happens next", never silence.
     if not ocr.get("confident"):
         await _send(update, context,
-                    "slip လေး လက်ခံရရှိပါပြီ၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏\n\n"
-                    "စစ်ဆေးနေပါတယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ။")
+                    "slip လေး လက်ခံရရှိပါပြီဗျ၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏\n\n"
+                    "စစ်ပေးနေပါတယ်ဗျ၊ ခဏလေးစောင့်ပေးနော် — ရတာနဲ့ "
+                    "ကီးလေး ပို့ပေးပါ့မယ်ဗျ။")
         await _escalate(update, context, st, user, customer,
                         "OCR not confident — verify with vision",
                         slip_ocr=ocr, photo_path=path)
+        state_mod.save(st)
         return
-    # Confident slip — decide (issue / ask server / ask months).
+    # (7) Everything passes — issue the key at once, same handling.
     months = months or (AMOUNT_TO_MONTHS.get(ocr.get("amount_ks"))
                         if ocr.get("amount_ks") in AMOUNT_TO_MONTHS
                         else None)
@@ -930,9 +1112,21 @@ async def on_photo(update, context):
         await _issue_flow(update, context, st, user, customer, m, s,
                           slip_ocr=ocr)
     else:
+        # Server (or months) still missing — hold the VERIFIED slip so
+        # a later "JP" / "လွှဲပြီးပြီ" issues it at once, and wait
+        # for the missing piece instead of stalling.
+        held_txns = sorted(qr | oc)
+        held_ocr = {k: v for k, v in ocr.items()
+                    if k not in ("raw_text", "qr_text")}
+        if held_txns:
+            held_ocr["txn"] = held_txns[0]
+        customer["verified_slip"] = {"ocr": held_ocr, "months": months}
+        customer["checking_slip"] = False
+        customer["awaiting_slip"] = True
         for r in replies:
             await _send(update, context, r)
         if action == "ask_server":
+            customer["expecting"] = "server"
             await _send(update, context,
                         "ဘယ်ဆာဗာလေး ယူမလဲနော် — ရွေးပေးပါဗျ 👇",
                         reply_markup=SERVER_KB)
@@ -1106,6 +1300,41 @@ async def expiry_job(context):
         state_mod.save(st)
 
 
+async def digest_job(context):
+    """Daily 21:00: owner digest of the bot's OWN misses, so the
+    teaching job learns from real bot customers, not just @KHP25
+    history. Lists new unknown phrases (anonymized text only, max
+    20) plus today's escalation decisions (approved vs rejected).
+    Sends NOTHING when there is nothing new."""
+    st = context.bot_data["state"]
+    data_dir = os.path.dirname(state_mod.STATE_PATH)
+    last_ms = st.get("unknown_digest_at_ms", 0)
+    new = read_new_unknowns(data_dir, last_ms, limit=20)
+    today = now_mm().strftime("%d/%m/%Y")
+    approved, rejected = count_escalations_today(data_dir, today)
+    decided_today = approved + rejected
+    digest_date = st.get("unknown_digest_date", "")
+    if not new and not (decided_today and digest_date != today):
+        return
+    lines = ["📝 ဒီနေ့ bot မသိတဲ့ စကားများ\n"]
+    if new:
+        for phrase in new:
+            lines.append(f"• {phrase}")
+    else:
+        lines.append("• (အသစ်မရှိပါ)")
+    lines.append("")
+    lines.append(f"Slip စစ်ချက် — ခွင့်ပြု {approved} ခု၊ "
+                 f"မပေး {rejected} ခု")
+    try:
+        await context.bot.send_message(chat_id=OWNER_ID,
+                                       text="\n".join(lines))
+    except Exception:
+        return
+    st["unknown_digest_at_ms"] = int(now_mm().timestamp() * 1000)
+    st["unknown_digest_date"] = today
+    state_mod.save(st)
+
+
 # ---------------------------------------------------------------- error handling
 async def on_error(update, context):
     log.exception("update failed: %s", context.error)
@@ -1147,4 +1376,6 @@ def build_app():
         jq.run_repeating(health_job, interval=30 * 60, first=60)
         jq.run_daily(expiry_job,
                      time=datetime.time(9, 0, tzinfo=MM))
+        jq.run_daily(digest_job,
+                     time=datetime.time(21, 0, tzinfo=MM))
     return app
