@@ -893,13 +893,24 @@ class TestTestkeyV121(unittest.TestCase):
             os.makedirs(bindir)
             fake = os.path.join(bindir, "sslocal")
             with open(fake, "w") as fh:
-                fh.write("#!/bin/sh\nexit 0\n")
+                # v1.2.2: the resolver checks the version — the fake
+                # must report a rust-style (1.x) version to be used.
+                fh.write("#!/bin/sh\necho 'shadowsocks 1.21.2'\n")
             os.chmod(fake, 0o755)
             fake_python = os.path.join(bindir, "python")
+            real_isfile = os.path.isfile
+
+            def _isfile(p):
+                if p == "/usr/local/bin/sslocal":
+                    return False
+                return real_isfile(p)
+
             with mock.patch.object(testkey.sys, "executable",
                                    fake_python), \
                  mock.patch.object(testkey.shutil, "which",
-                                   return_value=None):
+                                   return_value=None), \
+                 mock.patch.object(testkey.os.path, "isfile",
+                                   side_effect=_isfile):
                 self.assertEqual(testkey.resolve_sslocal(), fake)
 
     def test_resolve_returns_none_when_nowhere(self):
@@ -982,6 +993,162 @@ class TestTestkeyV121(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(out_link, self._LINK)
         self.assertIsNone(err)
+
+
+class TestTestkeyV122(unittest.TestCase):
+    """v1.2.2: the classic Python shadowsocks 2.8.2 does NOT support
+    AEAD ciphers (chacha20-ietf-poly1305) — live /ok failure
+    2026-12-03 05:42: "method chacha20-ietf-poly1305 not supported".
+    Only the shadowsocks-rust binary (1.x version) may run a
+    test-connect; a classic-only server must fail with the cipher
+    named, never the generic "test-connect failed" line."""
+
+    _LINK = ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0cGFzc3dvcmQ"
+             "@khp-pre8s.hi-hi.giize.com:1081#SG-Test")
+
+    def _make_fake(self, bindir, version):
+        fake = os.path.join(bindir, "sslocal")
+        with open(fake, "w") as fh:
+            fh.write("#!/bin/sh\necho '%s'\n" % version)
+        os.chmod(fake, 0o755)
+        return fake
+
+    def test_resolve_prefers_rust_bin_over_venv_sslocal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            self._make_fake(bindir, "shadowsocks 1.21.2")
+            fake_python = os.path.join(bindir, "python")
+            real_isfile = os.path.isfile
+            real_access = os.access
+
+            def _isfile(p):
+                if p == "/usr/local/bin/sslocal":
+                    return True
+                return real_isfile(p)
+
+            def _access(p, mode):
+                if p == "/usr/local/bin/sslocal":
+                    return True
+                return real_access(p, mode)
+
+            version = mock.Mock()
+            version.stdout = "shadowsocks 1.21.2\n"
+            version.stderr = ""
+            with mock.patch.object(testkey.sys, "executable",
+                                   fake_python), \
+                 mock.patch.object(testkey.shutil, "which",
+                                   return_value=None), \
+                 mock.patch.object(testkey.os.path, "isfile",
+                                   side_effect=_isfile), \
+                 mock.patch.object(testkey.os, "access",
+                                   side_effect=_access), \
+                 mock.patch.object(testkey.subprocess, "run",
+                                   return_value=version):
+                self.assertEqual(testkey.resolve_sslocal(),
+                                 "/usr/local/bin/sslocal")
+
+    def test_resolve_skips_python_sslocal_for_rust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            self._make_fake(bindir, "shadowsocks 2.8.2")
+            fake_python = os.path.join(bindir, "python")
+            real_isfile = os.path.isfile
+            real_access = os.access
+
+            def _isfile(p):
+                if p == "/usr/local/bin/sslocal":
+                    return True
+                return real_isfile(p)
+
+            def _access(p, mode):
+                if p == "/usr/local/bin/sslocal":
+                    return True
+                return real_access(p, mode)
+
+            def _version(cmd, **kw):
+                out = mock.Mock()
+                if cmd[0] == "/usr/local/bin/sslocal":
+                    out.stdout = "shadowsocks 1.21.2\n"
+                else:
+                    out.stdout = "shadowsocks 2.8.2\n"
+                out.stderr = ""
+                return out
+
+            with mock.patch.object(testkey.sys, "executable",
+                                   fake_python), \
+                 mock.patch.object(testkey.shutil, "which",
+                                   return_value=None), \
+                 mock.patch.object(testkey.os.path, "isfile",
+                                   side_effect=_isfile), \
+                 mock.patch.object(testkey.os, "access",
+                                   side_effect=_access), \
+                 mock.patch.object(testkey.subprocess, "run",
+                                   side_effect=_version):
+                self.assertEqual(testkey.resolve_sslocal(),
+                                 "/usr/local/bin/sslocal")
+
+    def test_test_key_names_cipher_problem_with_only_python_sslocal(self):
+        # The real version check runs against the fake script —
+        # no mocking of the version call here.
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            self._make_fake(bindir, "shadowsocks 2.8.2")
+            fake_python = os.path.join(bindir, "python")
+            real_isfile = os.path.isfile
+
+            def _isfile(p):
+                if p == "/usr/local/bin/sslocal":
+                    return False
+                return real_isfile(p)
+
+            with mock.patch.object(testkey.sys, "executable",
+                                   fake_python), \
+                 mock.patch.object(testkey.shutil, "which",
+                                   return_value=None), \
+                 mock.patch.object(testkey.os.path, "isfile",
+                                   side_effect=_isfile):
+                ok, ip = testkey.test_key(self._LINK, "172.236.141.190")
+        self.assertFalse(ok)
+        self.assertEqual(ip, "")
+        self.assertIn("chacha20-ietf-poly1305", testkey.LAST_ERROR)
+
+    def test_issue_key_error_names_cipher_problem(self):
+        # Owner-facing: /ok on a classic-only server must surface
+        # the cipher problem, not the generic failure line.
+        plan = {"tag": "Test__3_3_2027", "server": "SG",
+                "total_gb": 400 * 1073741824, "marzban_expire": 0,
+                "xui_expiry_ms": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            self._make_fake(bindir, "shadowsocks 2.8.2")
+            fake_python = os.path.join(bindir, "python")
+            real_isfile = os.path.isfile
+
+            def _isfile(p):
+                if p == "/usr/local/bin/sslocal":
+                    return False
+                return real_isfile(p)
+
+            with mock.patch.object(panels, "unique_tag",
+                                   return_value="Test__3_3_2027"), \
+                 mock.patch.object(panels, "create_on_server",
+                                   return_value=(True, self._LINK, None)), \
+                 mock.patch.object(panels, "delete_on_server",
+                                   return_value=True), \
+                 mock.patch.object(testkey.sys, "executable",
+                                   fake_python), \
+                 mock.patch.object(testkey.shutil, "which",
+                                   return_value=None), \
+                 mock.patch.object(testkey.os.path, "isfile",
+                                   side_effect=_isfile):
+                ok, out_link, err = panels.issue_key(plan, "pw")
+        self.assertFalse(ok)
+        self.assertIsNone(out_link)
+        self.assertIn("chacha20-ietf-poly1305", err)
 
 
 class TestStalePlanV121(unittest.TestCase):

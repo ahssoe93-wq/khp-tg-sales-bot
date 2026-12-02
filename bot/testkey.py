@@ -11,6 +11,7 @@ The key password is used transiently only; never stored or logged.
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -25,23 +26,73 @@ FORWARDER = os.path.join(HERE, "..", "tools", "forwarder.py")
 # never hide behind the generic "test-connect failed" line.
 LAST_ERROR = None
 
+# v1.2.2: the classic Python shadowsocks 2.8.2 does NOT support AEAD
+# ciphers (chacha20-ietf-poly1305) — the VPS log of 2026-12-03 05:42
+# proved it: "method chacha20-ietf-poly1305 not supported". Every
+# Marzban/3X-UI Outline key uses that cipher, so a test run with the
+# classic client can never work. Only the shadowsocks-rust binary
+# (which reports a 1.x version) may be used for test-connect.
+CIPHER_ERROR = ("sslocal on this server does not support "
+                "chacha20-ietf-poly1305 — install the "
+                "shadowsocks-rust sslocal binary")
+
+# The shadowsocks-rust binary location (install.sh puts it here).
+RUST_BIN = "/usr/local/bin/sslocal"
+
+# Set by resolve_sslocal(): True when sslocal binaries exist but
+# none of them supports AEAD ciphers — so test_key can name the
+# cipher problem instead of "sslocal not found".
+_RESOLVE_SAW_UNUSABLE = False
+
+
+def _supports_aead(path):
+    """True when the sslocal at path supports AEAD ciphers.
+    Runs the candidate with --version (timeout 5s): a 1.x version
+    is shadowsocks-rust (AEAD-capable); a 2.x/3.x version is the
+    classic Python client (no AEAD support). Any version-check
+    failure, or an unparseable version, means NOT capable — a
+    binary we cannot confirm must never be trusted with a test."""
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True,
+                           text=True, timeout=5)
+    except Exception:
+        return False
+    out = (r.stdout or "") + "\n" + (r.stderr or "")
+    m = re.search(r"(\d+)\.(\d+)", out)
+    if not m:
+        return False
+    return int(m.group(1)) == 1
+
+
+def _candidate_paths():
+    """Ordered sslocal locations: the rust binary first (it is the
+    only AEAD-capable one), then PATH, then the venv bin."""
+    paths = [RUST_BIN]
+    found = shutil.which("sslocal")
+    if found and found not in paths:
+        paths.append(found)
+    venv_bin = os.path.join(os.path.dirname(sys.executable), "sslocal")
+    if venv_bin not in paths:
+        paths.append(venv_bin)
+    return paths
+
 
 def resolve_sslocal():
-    """Find the sslocal binary. The VPS install puts it in the venv
-    bin (NOT on the systemd service PATH), so PATH alone is not
-    enough — check the interpreter's own bin dir too, then the
-    shadowsocks-rust fallback location. Returns the path, or None
-    when sslocal is nowhere to be found. Never returns a bare
-    "sslocal" string that cannot spawn."""
-    found = shutil.which("sslocal")
-    if found:
-        return found
-    venv_bin = os.path.join(os.path.dirname(sys.executable), "sslocal")
-    if os.path.isfile(venv_bin) and os.access(venv_bin, os.X_OK):
-        return venv_bin
-    rust_bin = "/usr/local/bin/sslocal"
-    if os.path.isfile(rust_bin) and os.access(rust_bin, os.X_OK):
-        return rust_bin
+    """Find an AEAD-capable sslocal binary. The VPS install puts
+    the classic client in the venv bin (NOT on the systemd service
+    PATH), so PATH alone is not enough — and the classic client
+    cannot run an AEAD test at all, so it must be skipped even
+    when it is the only binary present. Returns the path, or None
+    when no usable sslocal exists. Never returns a bare "sslocal"
+    string that cannot spawn."""
+    global _RESOLVE_SAW_UNUSABLE
+    _RESOLVE_SAW_UNUSABLE = False
+    for path in _candidate_paths():
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        if _supports_aead(path):
+            return path
+        _RESOLVE_SAW_UNUSABLE = True
     return None
 
 
@@ -55,8 +106,9 @@ def _port_open(port):
 
 def test_key(link, expected_ip=None, timeout=90):
     """Returns (ok, observed_exit_ip)."""
-    global LAST_ERROR
+    global LAST_ERROR, _RESOLVE_SAW_UNUSABLE
     LAST_ERROR = None
+    _RESOLVE_SAW_UNUSABLE = False
     link = (link or "").strip()
     if not link.startswith("ss://"):
         return False, ""
@@ -76,11 +128,15 @@ def test_key(link, expected_ip=None, timeout=90):
     # fail fast with a NAMED reason (v1.2.1 — the live /ok failures
     # of 2026-12-03 05:14 were exactly this: sslocal in the venv
     # bin, not on the service PATH, so every test "failed" and the
-    # bot deleted good keys).
+    # bot deleted good keys; v1.2.2 — the 05:42 failures were the
+    # classic client rejecting the AEAD cipher outright).
     sslocal = resolve_sslocal()
     if not sslocal:
-        LAST_ERROR = ("sslocal not found on this server — "
-                      "test-connect cannot run")
+        if _RESOLVE_SAW_UNUSABLE:
+            LAST_ERROR = CIPHER_ERROR
+        else:
+            LAST_ERROR = ("sslocal not found on this server — "
+                          "test-connect cannot run")
         return False, ""
 
     pid = os.getpid()

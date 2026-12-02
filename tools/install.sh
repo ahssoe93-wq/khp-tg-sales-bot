@@ -26,13 +26,22 @@ echo "== python venv + deps =="
 python3 -m venv venv
 ./venv/bin/pip install -q --upgrade pip
 ./venv/bin/pip install -q -r requirements.txt
-# sslocal (test-connect) — classic shadowsocks client.
-./venv/bin/pip install -q "shadowsocks==2.8.2" || {
-    echo "pip shadowsocks failed — trying shadowsocks-rust binary"
-    curl -sL -o /tmp/ss-rust.tar.xz \
-      https://github.com/shadowsocks/shadowsocks-rust/releases/download/v1.21.2/shadowsocks-v1.21.2.x86_64-unknown-linux-musl.tar.xz
-    tar -xf /tmp/ss-rust.tar.xz -C /tmp
-    install -m 755 /tmp/sslocal /usr/local/bin/sslocal
+# sslocal (test-connect) — the classic shadowsocks client.
+./venv/bin/pip install -q "shadowsocks==2.8.2"
+# v1.2.2: the classic client does NOT support AEAD ciphers
+# (chacha20-ietf-poly1305), which is what every Marzban/3X-UI
+# Outline key uses — live /ok failure 2026-12-03 05:42:
+# "method chacha20-ietf-poly1305 not supported". The
+# shadowsocks-rust binary is REQUIRED, so install it ALWAYS
+# (not only when pip fails).
+echo "== shadowsocks-rust sslocal (AEAD-capable, required) =="
+curl -sL -o /tmp/ss-rust.tar.xz \
+  https://github.com/shadowsocks/shadowsocks-rust/releases/download/v1.21.2/shadowsocks-v1.21.2.x86_64-unknown-linux-musl.tar.xz
+tar -xf /tmp/ss-rust.tar.xz -C /tmp
+install -m 755 /tmp/sslocal /usr/local/bin/sslocal
+/usr/local/bin/sslocal --version || {
+    echo "ERROR: shadowsocks-rust sslocal did not install correctly"
+    exit 1
 }
 
 echo "== .env =="
