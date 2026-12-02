@@ -6,14 +6,17 @@ Run from the repo root:
 The Hein Htet slip (tests/test_slip_heinh_tet.jpg) is a REAL KBZPay
 receipt — tid 01004354071013373137, 03/12/2026 00:06:46 MM, 10,000 Ks.
 """
+import base64
 import datetime
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bot import sales_core as core  # noqa: E402
+from bot import panels, sales_core as core, testkey  # noqa: E402
 
 SLIP = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                     "test_slip_heinh_tet.jpg")
@@ -296,13 +299,17 @@ class TestFlowDecide(unittest.TestCase):
         self.assertNotEqual(action, "issue")
         self.assertIn("slip ပုံ", replies[0])
 
-    def test_paid_claim_with_verified_slip_issues(self):
+    def test_paid_claim_with_verified_slip_but_stale_plan_asks_server(self):
+        # v1.2.1: a verified slip held + a STORED plan (no fresh
+        # piece) must never issue — the stored months/server may be
+        # a leftover from an earlier flow (the old test issued from
+        # them; that is exactly the stale-plan bug).
         cust = {"name": "Test", "form": None}
-        action, _r, hint = core.decide(
+        action, replies, _ = core.decide(
             cust, {"paid_claim"}, 2, "SG", None,
             {"slip_verified": True})
-        self.assertEqual(action, "issue")
-        self.assertEqual(hint, (2, "SG"))
+        self.assertEqual(action, "ask_server")
+        self.assertIn("ဘယ်ဆာဗာ", replies[0])
 
     def test_buy_same_plan_while_awaiting_reconfirms(self):
         # v1.1.1: a buy intent while a slip is awaited must re-check
@@ -789,12 +796,18 @@ class TestDecideV12(unittest.TestCase):
             self.assertNotIn("စစ်နေတုန်း", r)
             self.assertNotIn("ဘယ်နှစ်လယူမလဲ", r)
 
-    def test_unknown_with_plan_steers_to_slip(self):
+    def test_unknown_with_stored_plan_never_declares(self):
+        # v1.2.1: the old behaviour declared the stored plan here
+        # ("1 လ (SG) ယူမယ်နော် — slip လေး ပို့ပေးပါဗျ") on ANY
+        # unknown message while a slip was awaited — including a
+        # plain "တာတာပါ" (bye) after failed /ok attempts. A stored
+        # plan is never declared: the rotating fallback answers.
         cust = {"name": "Test", "form": None}
-        _a, replies, _p = core.decide(
+        action, replies, _p = core.decide(
             cust, {"unknown"}, 1, "SG", None, {"awaiting_slip": True})
-        self.assertIn("1 လ (SG)", replies[0])
-        self.assertIn("slip လေး ပို့ပေးပါဗျ", replies[0])
+        self.assertEqual(action, "reply_only")
+        self.assertNotIn("1 လ (SG)", replies[0])
+        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", replies[0])
 
 
 class TestSanitizeV12(unittest.TestCase):
@@ -864,3 +877,156 @@ class TestBlueBgOcrV12(unittest.TestCase):
         self.assertEqual(out.get("amount_ks"), 4000)
         self.assertEqual(out.get("recipient"), "U Aung Hein Soe")
         self.assertEqual(out.get("date"), "03/12/2026")
+
+
+class TestTestkeyV121(unittest.TestCase):
+    """v1.2.1: sslocal must resolve from the venv bin (the VPS
+    install puts it there, NOT on the systemd service PATH) — and
+    a test that cannot run must NAME the cause."""
+
+    _LINK = ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0cGFzc3dvcmQ"
+             "@khp-pre8s.hi-hi.giize.com:1081#SG-Test")
+
+    def test_resolve_finds_venv_sslocal_when_not_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            fake = os.path.join(bindir, "sslocal")
+            with open(fake, "w") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(fake, 0o755)
+            fake_python = os.path.join(bindir, "python")
+            with mock.patch.object(testkey.sys, "executable",
+                                   fake_python), \
+                 mock.patch.object(testkey.shutil, "which",
+                                   return_value=None):
+                self.assertEqual(testkey.resolve_sslocal(), fake)
+
+    def test_resolve_returns_none_when_nowhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            fake_python = os.path.join(bindir, "python")
+            real_isfile = os.path.isfile
+
+            def _isfile(p):
+                if p == "/usr/local/bin/sslocal":
+                    return False
+                return real_isfile(p)
+
+            with mock.patch.object(testkey.sys, "executable",
+                                   fake_python), \
+                 mock.patch.object(testkey.shutil, "which",
+                                   return_value=None), \
+                 mock.patch.object(testkey.os.path, "isfile",
+                                   side_effect=_isfile):
+                self.assertIsNone(testkey.resolve_sslocal())
+
+    def test_test_key_fails_cleanly_without_sslocal(self):
+        with mock.patch.object(testkey, "resolve_sslocal",
+                               return_value=None):
+            ok, ip = testkey.test_key(self._LINK, "172.236.141.190")
+        self.assertFalse(ok)
+        self.assertEqual(ip, "")
+        self.assertIn("sslocal not found", testkey.LAST_ERROR)
+
+    def test_test_key_success_when_sslocal_resolves(self):
+        proc = mock.Mock()
+        proc.wait.return_value = 0
+        curl_result = mock.Mock()
+        curl_result.stdout = "172.236.141.190\n"
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("https_proxy", "HTTPS_PROXY")}
+        with mock.patch.object(testkey, "resolve_sslocal",
+                               return_value="/usr/bin/sslocal"), \
+             mock.patch.object(testkey.subprocess, "Popen",
+                               return_value=proc), \
+             mock.patch.object(testkey.subprocess, "run",
+                               return_value=curl_result), \
+             mock.patch.object(testkey, "_port_open",
+                               return_value=True), \
+             mock.patch.dict(os.environ, env, clear=True):
+            ok, ip = testkey.test_key(self._LINK, "172.236.141.190")
+        self.assertTrue(ok)
+        self.assertEqual(ip, "172.236.141.190")
+        self.assertIsNone(testkey.LAST_ERROR)
+
+    def test_issue_key_error_names_missing_sslocal(self):
+        plan = {"tag": "Test__3_3_2027", "server": "SG",
+                "total_gb": 400 * 1073741824, "marzban_expire": 0,
+                "xui_expiry_ms": 0}
+        with mock.patch.object(panels, "unique_tag",
+                               return_value="Test__3_3_2027"), \
+             mock.patch.object(panels, "create_on_server",
+                               return_value=(True, self._LINK, None)), \
+             mock.patch.object(panels, "delete_on_server",
+                               return_value=True), \
+             mock.patch.object(testkey, "resolve_sslocal",
+                               return_value=None):
+            ok, out_link, err = panels.issue_key(plan, "pw")
+        self.assertFalse(ok)
+        self.assertIsNone(out_link)
+        self.assertIn("sslocal not found", err)
+
+    def test_issue_key_succeeds_when_test_connect_passes(self):
+        plan = {"tag": "Test__3_3_2027", "server": "SG",
+                "total_gb": 400 * 1073741824, "marzban_expire": 0,
+                "xui_expiry_ms": 0}
+        with mock.patch.object(panels, "unique_tag",
+                               return_value="Test__3_3_2027"), \
+             mock.patch.object(panels, "create_on_server",
+                               return_value=(True, self._LINK, None)), \
+             mock.patch.object(panels, "test_key",
+                               return_value=(True, "172.236.141.190")):
+            ok, out_link, err = panels.issue_key(plan, "pw")
+        self.assertTrue(ok)
+        self.assertEqual(out_link, self._LINK)
+        self.assertIsNone(err)
+
+
+class TestStalePlanV121(unittest.TestCase):
+    """v1.2.1: the bot must NEVER declare months/server the customer
+    did not state in THIS conversation — no stored-plan declaration
+    from a farewell, a credit question, or a stale tap."""
+
+    def test_farewell_with_stored_plan_never_declares(self):
+        # Live bug (a): "တာတာပါ" after failed /ok attempts declared
+        # "3 လ (SG) ယူမယ်နော်" from the owner's /ok args.
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, 3, "SG", None,
+            {"awaiting_slip": True, "slip_verified": True})
+        self.assertEqual(action, "reply_only")
+        self.assertNotIn("3 လ (SG)", replies[0])
+        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", replies[0])
+
+    def test_credit_question_with_stale_plan_asks_months_only(self):
+        # Live bug (b): "အကြွေးရလား" must ask months/server — never
+        # declare the stale "2 လ (SG)" or payment details.
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"credit"}, 2, "SG", None, {})
+        self.assertEqual(action, "ask_months")
+        self.assertIn("ဘယ်ဆာဗာလေး ယူမလဲ", replies[0])
+        self.assertNotIn("2 လ (SG)", replies[0])
+        self.assertNotIn("ငွေလွှဲ", replies[0])
+
+    def test_fresh_plan_still_asks_slip(self):
+        # Positive control: a plan stated fresh in THIS message
+        # still declares and asks for the slip.
+        cust = {"name": "Test", "form": None}
+        action, replies, _ = core.decide(
+            cust, {"unknown"}, 3, "SG", None,
+            {"text_months": 3, "text_server": "SG"})
+        self.assertEqual(action, "ask_slip")
+        self.assertIn("3 လ (SG)", replies[0])
+
+    def test_paid_claim_with_fresh_server_and_slip_issues(self):
+        # Positive control: verified 10,000 Ks slip + fresh "SG"
+        # still issues (3 months from the slip amount).
+        cust = {"name": "Test", "form": None}
+        action, _r, hint = core.decide(
+            cust, {"paid_claim"}, 2, "SG", {"amount_ks": 10000},
+            {"slip_verified": True, "text_server": "SG"})
+        self.assertEqual(action, "issue")
+        self.assertEqual(hint, (3, "SG"))

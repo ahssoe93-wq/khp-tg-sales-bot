@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bot import handlers, state as state_mod  # noqa: E402
 from bot.config import OWNER_ID, TRIAL_LINKS  # noqa: E402
-from bot.sales_core import ocr_slip  # noqa: E402
+from bot.sales_core import now_mm, ocr_slip  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SLIP = os.path.join(HERE, "test_slip_heinh_tet.jpg")
@@ -1105,15 +1105,21 @@ class TestGibberishV12(FlowTestCase):
             self.assertNotIn("ဘယ်နှစ်လယူမလဲ", t)
 
     def test_gibberish_while_awaiting_steers_to_plan(self):
+        # v1.2.1: gibberish while a slip is awaited must NOT declare
+        # the stored plan (the old test asserted "1 လ (SG)" here —
+        # that is the stale-plan bug from the 05:16 live test, where
+        # a plain "တာတာပါ" got "3 လ (SG) ယူမယ်နော်"). The rotating
+        # fallback answers instead; the plan is never declared.
         self._callback("buy:m:1")
         self._callback("buy:s:SG")
         self._text("ငါမျိုး")
         reply = self._customer_texts()[-1]
-        self.assertIn("1 လ (SG)", reply)
-        self.assertIn("slip လေး ပို့ပေးပါဗျ", reply)
+        self.assertNotIn("1 လ (SG)", reply)
+        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", reply)
         self._text("တတပြီ")
         reply = self._customer_texts()[-1]
-        self.assertIn("1 လ (SG)", reply)
+        self.assertNotIn("1 လ (SG)", reply)
+        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", reply)
 
     def test_korea_gets_server_only_answer(self):
         self._callback("buy:m:1")
@@ -1217,3 +1223,59 @@ class TestUsernameV12(FlowTestCase):
                             for cap in self._owner_photo_captions()))
         self.assertFalse(any("@" in (cap or "")
                             for cap in self._owner_photo_captions()))
+
+
+class TestStalePlanV121(FlowTestCase):
+    """v1.2.1: months/server the customer did not state in THIS
+    conversation are never declared — not from a farewell, not
+    from a credit question, not from a stale server tap."""
+
+    def _stale_plan(self, months, server):
+        cust = handlers._customer(self.st, self.user)
+        cust["months"] = months
+        cust["server"] = server
+        return cust
+
+    def test_farewell_with_stored_plan_never_declares(self):
+        # Live bug (a): "တာတာပါ" after failed /ok attempts declared
+        # "3 လ (SG) ယူမယ်နော်" from the owner's /ok args.
+        cust = self._stale_plan(3, "SG")
+        cust["awaiting_slip"] = True
+        cust["verified_slip"] = {
+            "ocr": {"amount_ks": 10000, "date": "02/12/2026",
+                    "recipient": "U Aung Hein Soe"},
+            "months": 3}
+        self._text("တာတာပါ")
+        full = " ".join(self._customer_texts())
+        self.assertNotIn("3 လ (SG) ယူမယ်နော်", full)
+        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", full)
+
+    def test_credit_question_with_stale_plan_asks_months_only(self):
+        # Live bug (b): "အကြွေးရလား" must ask months/server — never
+        # declare the stale "2 လ (SG)" or payment details.
+        self._stale_plan(2, "SG")
+        self._text("အကြွေးရလား")
+        full = " ".join(self._customer_texts())
+        self.assertIn("ဘယ်ဆာဗာလေး ယူမလဲ", full)
+        self.assertNotIn("2 လ (SG) ယူမယ်နော်", full)
+        self.assertNotIn("ငွေလွှဲရန်", full)
+
+    def test_fresh_taps_still_declare_plan(self):
+        # Positive control: buy:m:2 -> buy:s:SG still declares
+        # "2 လ (SG)" + payment details.
+        self._callback("buy:m:2")
+        q = self._callback("buy:s:SG")
+        self.assertEqual(len(q.edited), 1)
+        self.assertIn("2 လ (SG) ယူမယ်နော်", q.edited[0][0])
+        self.assertIn("ငွေလွှဲရန်", q.edited[0][0])
+
+    def test_stale_months_tap_asks_months_only(self):
+        # months=2 stamped 31 minutes ago (stale) + SG tap: ask
+        # months, never declare the plan.
+        cust = self._stale_plan(2, "SG")
+        cust["months_ms"] = (int(now_mm().timestamp() * 1000)
+                             - 31 * 60 * 1000)
+        cust["expecting"] = "server"
+        q = self._callback("buy:s:SG")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", q.edited[0][0])
+        self.assertNotIn("2 လ (SG) ယူမယ်နော်", q.edited[0][0])

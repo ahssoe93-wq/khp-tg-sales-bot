@@ -23,6 +23,12 @@ MM = datetime.timezone(datetime.timedelta(hours=6, minutes=30))
 HERE = os.path.dirname(os.path.abspath(__file__))
 USED_TXNS_PATH = os.path.join(HERE, "..", "data", "used_txns.json")
 
+# A stored plan is "live" only when its months were set within this
+# window (v1.2.1). Taps/text/caption stamp months_ms when months come
+# from a fresh source; older — or never stamped — is a leftover from
+# an earlier session and must never declare or complete a plan.
+MONTHS_FRESH_MS = 30 * 60 * 1000
+
 
 # ---------------------------------------------------------------- dates
 def now_mm():
@@ -1103,34 +1109,57 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if slip_ocr and slip_ocr.get("amount_ks") in AMOUNT_TO_MONTHS:
         slip_amount_months = AMOUNT_TO_MONTHS[slip_ocr["amount_ks"]]
     has_slip = "slip" in intents
-    # Freshness (v1.1.1): a stored months/server from an earlier,
-    # finished flow is STALE — the bot once declared
+    # Freshness (v1.1.1, tightened v1.2.1): a stored months/server
+    # from an earlier, finished flow is STALE — the bot once declared
     # "2 လ (SG) ယူမယ်နော်" from a months value left over from a
     # previous test session when the customer had only typed "SG",
     # and a stale awaiting_slip made it demand a slip for a plan the
     # customer never confirmed in this flow. A stored piece counts
-    # only when a verified slip is held, or when the bot just asked
-    # for the OTHER piece and the customer answered it (expecting
-    # match). Everything below declares plans from the FRESH values
-    # only.
+    # ONLY when the bot just asked for the OTHER piece and the
+    # customer answered it (expecting match), or the name answer
+    # completed the plan in THIS flow (plan_fresh), or — for a held
+    # verified slip — the stored plan was set FRESH in this flow
+    # (plan_live: months stamped within MONTHS_FRESH_MS, e.g. the
+    # buy:m: -> buy:s: taps minutes before the slip photo). A held
+    # verified slip otherwise contributes only its amount (months
+    # implied by what was paid) — never the stored months/server.
+    # Everything below declares plans from the FRESH values only.
     text_months = ctx.get("text_months")
     text_server = ctx.get("text_server")
     expecting = ctx.get("expecting")
+    # (v1.2.1) A stored plan counts only when it was set FRESH in
+    # this flow — months stamped within MONTHS_FRESH_MS. Older, or
+    # never stamped, is a leftover from an earlier session.
+    plan_live = False
+    _ms = ctx.get("months_ms")
+    if _ms:
+        try:
+            plan_live = (int(now_mm().timestamp() * 1000) - int(_ms)
+                         < MONTHS_FRESH_MS)
+        except (TypeError, ValueError):
+            plan_live = False
     if ctx.get("slip_verified"):
-        fresh_months = text_months or slip_amount_months or months
-        fresh_server = text_server or server
+        fresh_months = text_months or slip_amount_months
+        fresh_server = text_server
+        if plan_live and months and server:
+            # The stored plan was set fresh in THIS flow (a tap or
+            # text minutes ago — e.g. buy:m: -> buy:s: -> slip
+            # photo): it is the live plan the slip pays for, not a
+            # leftover, so it may complete the verified slip.
+            fresh_months = fresh_months or months
+            fresh_server = fresh_server or server
     else:
         fresh_months = text_months
         fresh_server = text_server
-        if expecting == "server" and text_server and months:
-            fresh_months = months
-        if expecting == "months" and text_months and server:
-            fresh_server = server
-        if ctx.get("plan_fresh") and months and server:
-            # The name answer completed the plan (buy-for-other): the
-            # stored months/server were confirmed in THIS flow.
-            fresh_months = months
-            fresh_server = server
+    if expecting == "server" and text_server and months:
+        fresh_months = months
+    if expecting == "months" and text_months and server:
+        fresh_server = server
+    if ctx.get("plan_fresh") and months and server:
+        # The name answer completed the plan (buy-for-other): the
+        # stored months/server were confirmed in THIS flow.
+        fresh_months = months
+        fresh_server = server
     eff_months = fresh_months or slip_amount_months
 
     if "refusal" in intents:
@@ -1581,11 +1610,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # as unknown, but it IS the plan piece; a name answer sets
         # plan_fresh and completes the plan too. Both must fall
         # through to the bare-plan block below, never the fallback.)
-        if ctx.get("awaiting_slip") and months and server:
-            return ("reply_only",
-                    [f"{head}၊ {months} လ ({server}) ယူမယ်နော် — slip လေး "
-                     f"ပို့ပေးပါဗျ 🙏"],
-                    None)
+        # (v1.2.1: the old block here declared the STORED plan
+        # ("N လ (SG) ယူမယ်နော် — slip လေး ပို့ပေးပါဗျ") on ANY
+        # unknown message while a slip was awaited — including a
+        # plain "တာတာပါ" (bye) after a failed /ok. A stored plan is
+        # never declared. Fall through to the expecting nudges /
+        # rotating fallback below, which steer back without
+        # declaring.)
         if ctx.get("expecting") == "server":
             return ("reply_only",
                     [f"{head}၊ ဆာဗာလေး ရွေးပေးပါဗျ — SG / JP / TH 😊"],

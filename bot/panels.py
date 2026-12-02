@@ -334,7 +334,11 @@ def issue_key(plan, pw, dry_run=False):
         if ok_test:
             return True, link, None
         delete_on_server(server, tag, pw)
-    return False, None, "test-connect failed twice after recreate"
+    # Both attempts failed: surface the NAMED reason when the test
+    # could not run at all (v1.2.1: missing sslocal), so the owner
+    # alert says what is actually wrong instead of the generic line.
+    return False, None, (testkey.LAST_ERROR
+                         or "test-connect failed twice after recreate")
 
 
 def find_customer_key(base_name, pw):

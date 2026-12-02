@@ -26,7 +26,8 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from . import panels, state as state_mod
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
                      PLANS, TRIAL_LINKS)
-from .sales_core import (MM, HOW_TO_TG, classify, classify_photo,
+from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, classify,
+                         classify_photo,
                          clean_tag_name, count_escalations_today, decide,
                          detect_months, detect_server, detect_server_latest,
                          detect_unavailable_server, extract_key_name,
@@ -607,6 +608,7 @@ def _clear_flow(st, user_id):
     if rec:
         for k in ("awaiting_slip", "checking_slip", "verified_slip",
                   "expecting", "pending_qr_tid", "months", "server",
+                  "months_ms",
                   "troubleshooting", "orders", "swap_trial",
                   "swap_apologize", "key_name", "wants_credit",
                   "pending_owner", "pending_count", "checking_since_ms",
@@ -872,6 +874,24 @@ async def cmd_broadcast(update, context):
 
 
 # ---------------------------------------------------------------- callbacks
+# Months chosen in THIS flow (v1.2.1): stamped when months come from
+# a fresh source (buy:m: tap, text, or slip caption). Older than
+# MONTHS_FRESH_MS — or never stamped — is STALE and must never
+# declare a plan: the live test declared "2 လ (SG)" from a months=2
+# left over from an earlier session.
+
+
+def _months_fresh(customer):
+    ms = customer.get("months_ms")
+    if not ms:
+        return False
+    try:
+        return (int(now_mm().timestamp() * 1000) - int(ms)
+                < MONTHS_FRESH_MS)
+    except (TypeError, ValueError):
+        return False
+
+
 async def on_callback(update, context):
     st = context.bot_data["state"]
     query = update.callback_query
@@ -901,6 +921,9 @@ async def on_callback(update, context):
     elif data.startswith("buy:m:"):
         months = int(data.split(":")[2])
         customer["months"] = months
+        # Fresh months (v1.2.1): stamped so a later server tap can
+        # tell THIS flow's months from a leftover value.
+        customer["months_ms"] = int(now_mm().timestamp() * 1000)
         customer["expecting"] = "server"
         state_mod.save(st)
         await query.edit_message_text(
@@ -928,10 +951,12 @@ async def on_callback(update, context):
                                   m, server, slip_ocr=ocr)
                 return
         months = customer.get("months")
-        if not months or customer.get("expecting") != "server":
-            # No months chosen in THIS flow (stale or none) — never
-            # guess a plan (the old code defaulted to 1 month): ask
-            # months only.
+        if not months or customer.get("expecting") != "server" \
+                or not _months_fresh(customer):
+            # No FRESH months chosen in THIS flow (stale or none) —
+            # never declare a plan from a leftover value (v1.2.1:
+            # the live test declared "2 လ (SG)" from a months=2
+            # left over from an earlier session): ask months only.
             customer["expecting"] = "months"
             state_mod.save(st)
             await query.edit_message_text(
@@ -1009,6 +1034,7 @@ def _decide_ctx(st, user, customer, intents, text, text_months,
             "slip_verified": bool(customer.get("verified_slip")),
             "expecting": customer.get("expecting"),
             "text_months": text_months, "text_server": text_server,
+            "months_ms": customer.get("months_ms"),
             "server_asked": detect_unavailable_server(text),
             "unpaid_credit": [e for e in st.get("credit_queue", [])
                               if e.get("buyer_user_id") == user.id
@@ -1186,6 +1212,10 @@ async def on_text(update, context):
     server = text_server or customer.get("server")
     if months:
         customer["months"] = months
+    if text_months:
+        # Fresh months (v1.2.1): stamped so a later server tap can
+        # tell THIS flow's months from a leftover value.
+        customer["months_ms"] = int(now_mm().timestamp() * 1000)
     if server:
         customer["server"] = server
     # Credit flag: the customer asked for credit in an earlier message
@@ -1462,6 +1492,10 @@ async def on_photo(update, context):
     server = detect_server(caption) or customer.get("server")
     if months:
         customer["months"] = months
+    if detect_months(caption):
+        # Fresh months (v1.2.1): stamped so a later server tap can
+        # tell THIS flow's months from a leftover value.
+        customer["months_ms"] = int(now_mm().timestamp() * 1000)
     if server:
         customer["server"] = server
     # Download the largest photo.
@@ -1681,9 +1715,12 @@ async def on_photo(update, context):
     ctx = {"has_key": _has_key(st, user.id), "trial_key": False,
            # Caption pieces count as fresh (v1.1.1): a slip captioned
            # "JP 3 လ" names its own plan. The slip itself is verified,
-           # so stored months/server may complete it (slip_verified).
+           # so a stored plan set FRESH in this flow (months_ms,
+           # e.g. the buy:m: -> buy:s: taps minutes before the photo)
+           # may complete it — an old leftover may not (v1.2.1).
            "text_months": detect_months(caption),
            "text_server": detect_server(caption),
+           "months_ms": customer.get("months_ms"),
            "slip_verified": True}
     action, replies, plan_hint = decide(
         customer, {"slip"}, months, server, ocr, ctx)

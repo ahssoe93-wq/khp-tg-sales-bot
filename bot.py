@@ -20,7 +20,7 @@ from logging.handlers import RotatingFileHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from bot import handlers, panels, state as state_mod  # noqa: E402
+from bot import handlers, panels, state as state_mod, testkey  # noqa: E402
 from bot.config import (BOT_TOKEN, LOG_PATH, PANEL_PASSWORD,  # noqa: E402
                         STATE_PATH)
 from bot.sales_core import _qr_payload, ocr_slip, used_txns  # noqa: E402
@@ -131,6 +131,16 @@ def main():
         print("PANEL_PASSWORD not set — copy .env.example to .env.")
         return 2
     log.info("starting KHP sales bot (state: %s)", STATE_PATH)
+    # Startup self-check (v1.2.1): test-connect needs sslocal, and
+    # the VPS install leaves it in the venv bin (not on the service
+    # PATH). Log where it was found — or an ERROR when it is missing,
+    # so a silent test-connect failure is visible in the log at once.
+    _sslocal = testkey.resolve_sslocal()
+    if _sslocal:
+        log.info("test-connect sslocal: %s", _sslocal)
+    else:
+        log.error("test-connect sslocal MISSING — keys cannot be "
+                  "test-connected until sslocal is installed")
     app = handlers.build_app()
     app.run_polling(allowed_updates=["message", "callback_query"])
 

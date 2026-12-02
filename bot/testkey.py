@@ -20,6 +20,30 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORWARDER = os.path.join(HERE, "..", "tools", "forwarder.py")
 
+# Last test-connect failure reason, for the owner alert (v1.2.1):
+# a test that cannot RUN (sslocal missing) must name the cause,
+# never hide behind the generic "test-connect failed" line.
+LAST_ERROR = None
+
+
+def resolve_sslocal():
+    """Find the sslocal binary. The VPS install puts it in the venv
+    bin (NOT on the systemd service PATH), so PATH alone is not
+    enough — check the interpreter's own bin dir too, then the
+    shadowsocks-rust fallback location. Returns the path, or None
+    when sslocal is nowhere to be found. Never returns a bare
+    "sslocal" string that cannot spawn."""
+    found = shutil.which("sslocal")
+    if found:
+        return found
+    venv_bin = os.path.join(os.path.dirname(sys.executable), "sslocal")
+    if os.path.isfile(venv_bin) and os.access(venv_bin, os.X_OK):
+        return venv_bin
+    rust_bin = "/usr/local/bin/sslocal"
+    if os.path.isfile(rust_bin) and os.access(rust_bin, os.X_OK):
+        return rust_bin
+    return None
+
 
 def _port_open(port):
     try:
@@ -31,6 +55,8 @@ def _port_open(port):
 
 def test_key(link, expected_ip=None, timeout=90):
     """Returns (ok, observed_exit_ip)."""
+    global LAST_ERROR
+    LAST_ERROR = None
     link = (link or "").strip()
     if not link.startswith("ss://"):
         return False, ""
@@ -44,6 +70,17 @@ def test_key(link, expected_ip=None, timeout=90):
         host, port = hostport.rsplit(":", 1)
         port = int(port)
     except Exception:
+        return False, ""
+
+    # Resolve sslocal BEFORE starting anything: if it cannot run,
+    # fail fast with a NAMED reason (v1.2.1 — the live /ok failures
+    # of 2026-12-03 05:14 were exactly this: sslocal in the venv
+    # bin, not on the service PATH, so every test "failed" and the
+    # bot deleted good keys).
+    sslocal = resolve_sslocal()
+    if not sslocal:
+        LAST_ERROR = ("sslocal not found on this server — "
+                      "test-connect cannot run")
         return False, ""
 
     pid = os.getpid()
@@ -61,7 +98,6 @@ def test_key(link, expected_ip=None, timeout=90):
             ["python3", FORWARDER, str(fwd_port), host, str(port)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         server_host, server_port = "127.0.0.1", fwd_port
-    sslocal = shutil.which("sslocal") or "sslocal"
     cfg = {"server": server_host, "server_port": server_port,
            "local_address": "127.0.0.1", "local_port": local_port,
            "password": password, "method": method,
@@ -73,9 +109,11 @@ def test_key(link, expected_ip=None, timeout=90):
         proc = subprocess.Popen([sslocal, "-c", tmp_cfg],
                                 stdout=log_fh, stderr=subprocess.STDOUT)
     except Exception:
-        # sslocal missing / cannot spawn (the /ok stall of 2026-12-03
-        # 04:34): a test that cannot run is a FAILED test, never an
-        # exception escaping to the caller.
+        # sslocal cannot spawn (the /ok stall of 2026-12-03 04:34):
+        # a test that cannot run is a FAILED test, never an
+        # exception escaping to the caller — and the reason is named.
+        LAST_ERROR = ("sslocal not found on this server — "
+                      "test-connect cannot run")
         log_fh.close()
         try:
             os.remove(tmp_cfg)
