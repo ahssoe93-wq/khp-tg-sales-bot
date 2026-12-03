@@ -1127,6 +1127,15 @@ async def _answer_while_waiting(update, context, st, user, customer,
             st, customer, text, replies[0] if replies else ""))
         state_mod.save(st)
         return True
+    if action == "ai_reply_then_ask":
+        # (v1.2.6) While a slip is being checked, the pending buy
+        # question keeps its OLD bare re-prompt — the waiting path
+        # is untouched; the AI answer belongs to the main flow.
+        # replies[1] is that re-prompt, replies[0] the fallback.
+        if len(replies) > 1 and replies[1]:
+            await _send(update, context, replies[1])
+        state_mod.save(st)
+        return True
     if action not in ("reply_only", "follow_up") or not replies:
         return False
     for r in replies:
@@ -1464,6 +1473,17 @@ async def on_text(update, context):
         # Burmese; the dictated fallback is the safety net.
         await _send(update, context, await _ai_answer(
             st, customer, text, replies[0] if replies else ""))
+    elif action == "ai_reply_then_ask":
+        # Off-topic while a buy choice (server/months) is pending
+        # (v1.2.6, live test 2026-12-03 21:54): answer the question
+        # through the AI talk layer first, then re-ask the pending
+        # question ONCE. The flow state is kept — expecting is not
+        # touched by this action (see the tracking below), so the
+        # next valid choice still completes the plan.
+        await _send(update, context, await _ai_answer(
+            st, customer, text, replies[0] if replies else ""))
+        if len(replies) > 1 and replies[1]:
+            await _send(update, context, replies[1])
     else:
         for r in replies:
             await _send(update, context, r)

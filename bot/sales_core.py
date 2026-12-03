@@ -1181,7 +1181,11 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     ai_reply (v1.2.5): the pure-unknown fallback — handlers try the
     Gemini talk layer first and send replies[0] (the dictated
     fallback) when the AI is unavailable. plan_hint = (months, server)
-    when an issue/swap is decided."""
+    when an issue/swap is decided.
+    ai_reply_then_ask (v1.2.6): pure-unknown while a buy choice
+    (server/months) is pending — handlers send the AI answer first,
+    then replies[1] (the pending question) once. replies[0] is the
+    dictated fallback (AI safety net). The buy-flow state is kept."""
     form = customer.get("form")
     f = form_of(form)
     head = f"{f} ရေ" if f else ""
@@ -1749,14 +1753,6 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # never declared. Fall through to the expecting nudges /
         # fixed fallback below, which steer back without
         # declaring.)
-        if ctx.get("expecting") == "server":
-            return ("reply_only",
-                    [f"{head}၊ ဆာဗာလေး ရွေးပေးပါဗျ — SG / JP / TH 😊"],
-                    None)
-        if ctx.get("expecting") == "months":
-            return ("reply_only",
-                    [f"{head}၊ ဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ 😊"],
-                    None)
         # (v1.2.4, user 2026-12-03 18:30, live test "ထမ": the
         # rotating fallback is replaced by the user's exact wording.
         # form ko/ma -> that address; no form -> the dictated
@@ -1766,12 +1762,28 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # AI is unavailable. The text itself is unchanged: the
         # dictated fallback is still the safety net, never rotated.)
         addr = f if f else "အစ်ကို/အစ်မ"
-        return ("ai_reply",
-                [f"ဟုတ် {addr} ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
-                 f"ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
-                 f"တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
-                 f"မေးလို့ရပါတယ်ခင်ဗျ။"],
-                None)
+        fallback = (f"ဟုတ် {addr} ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
+                    f"ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
+                    f"တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
+                    f"မေးလို့ရပါတယ်ခင်ဗျ။")
+        if ctx.get("expecting") == "server":
+            # (v1.2.6, live test 2026-12-03 21:54: an off-topic
+            # question while a buy choice is pending got the bare
+            # re-prompt with no answer — "ဗိုလ်ချုပ်အောင်ဆန်းကိုသိလား"
+            # got only "ဘယ်နှစ်လယူမလဲနော်". Now the AI answers
+            # first, then the pending question is re-asked once.
+            # replies[0] is the dictated fallback (AI safety net),
+            # replies[1] is the pending question.)
+            return ("ai_reply_then_ask",
+                    [fallback,
+                     f"{head}၊ ဆာဗာလေး ရွေးပေးပါဗျ — SG / JP / TH 😊"],
+                    None)
+        if ctx.get("expecting") == "months":
+            return ("ai_reply_then_ask",
+                    [fallback,
+                     f"{head}၊ ဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ 😊"],
+                    None)
+        return ("ai_reply", [fallback], None)
     if intents in ({"unknown"}, {"ack"}):
         if fresh_months and not fresh_server:
             return ("ask_server",

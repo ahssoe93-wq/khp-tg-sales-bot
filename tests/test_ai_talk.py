@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""AI talk layer tests (v1.2.5) — free Gemini, talk only.
+"""AI talk layer tests (v1.2.6) — free Gemini, talk only.
 
 Unit tests use a mocked Gemini transport: no key, no network, no
 real credential anywhere. The live call was verified from this VM
-with the connector helper (2026-12-03): gemini-3.5-flash-lite
-returns natural Burmese for a free-form message (the helper's own
-generate call; the raw check also showed the model can split one
-reply across several response parts, which _extract_text joins).
+with the connector helper (2026-12-03): gemini-flash-lite-latest
+returns natural Burmese for a free-form message in ~1.5s (the
+helper's own generate call; the raw check also showed the model can
+split one reply across several response parts, which _extract_text
+joins). v1.2.6 switched the default from gemini-3.5-flash-lite,
+which stopped answering (no reply within 30s, live fallback on
+"အေးပါ" 2026-12-03 21:50).
 
 Handler tests drive handlers.on_text with fake Telegram objects
 (same harness shape as tests/test_flow.py) and mock handlers.ai_reply.
@@ -55,14 +58,14 @@ class TestAiReply(unittest.TestCase):
     def tearDown(self):
         self._env.stop()
 
-    def test_success_returns_text_and_posts_to_flash_lite(self):
+    def test_success_returns_text_and_posts_to_gemini(self):
         post = _fake_post(_resp("ဟုတ်ကဲ့ဗျ 😊 ကူညီပေးပါ့မယ်နော်။"))
         out = ai_talk.ai_reply("ဖုန်းအသစ်လဲလိုက်လို့ ကီးလေး ပြန်ထည့်ရမလား",
                                _post=post)
         self.assertEqual(out, "ဟုတ်ကဲ့ဗျ 😊 ကူညီပေးပါ့မယ်နော်။")
         self.assertEqual(len(post.calls), 1)
         url, payload, timeout = post.calls[0]
-        self.assertEqual(url, ai_talk.GEMINI_URL + "?key=" + FAKE_KEY)
+        self.assertEqual(url, ai_talk.gemini_url() + "?key=" + FAKE_KEY)
         self.assertEqual(timeout, ai_talk.AI_TIMEOUT_S)
         self.assertEqual(
             payload["systemInstruction"]["parts"][0]["text"],
@@ -115,6 +118,37 @@ class TestAiReply(unittest.TestCase):
         post = _fake_post(exc=Exception("503 Service Unavailable"))
         self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
 
+    def test_default_model_is_flash_lite_latest(self):
+        # v1.2.6: gemini-3.5-flash-lite hangs (verified 2026-12-03);
+        # the default is now gemini-flash-lite-latest.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_MODEL", None)
+            self.assertEqual(ai_talk.gemini_model(),
+                             "gemini-flash-lite-latest")
+            self.assertIn("gemini-flash-lite-latest",
+                          ai_talk.gemini_url())
+            post = _fake_post(_resp("ရပါတယ်ဗျ 😊"))
+            self.assertEqual(ai_talk.ai_reply("hi", _post=post),
+                             "ရပါတယ်ဗျ 😊")
+            self.assertIn("models/gemini-flash-lite-latest:generateContent",
+                          post.calls[0][0])
+
+    def test_gemini_model_env_override(self):
+        # A future model switch is a VPS .env edit, not a rebuild.
+        with mock.patch.dict(os.environ,
+                             {"GEMINI_MODEL": "gemini-flash-latest"}):
+            self.assertEqual(ai_talk.gemini_model(), "gemini-flash-latest")
+            post = _fake_post(_resp("ရပါတယ်ဗျ 😊"))
+            self.assertEqual(ai_talk.ai_reply("hi", _post=post),
+                             "ရပါတယ်ဗျ 😊")
+            self.assertIn("models/gemini-flash-latest:generateContent",
+                          post.calls[0][0])
+
+    def test_empty_env_model_falls_back_to_default(self):
+        with mock.patch.dict(os.environ, {"GEMINI_MODEL": ""}):
+            self.assertEqual(ai_talk.gemini_model(),
+                             "gemini-flash-lite-latest")
+
     def test_ai_enabled(self):
         self.assertTrue(ai_talk.ai_enabled())
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -149,6 +183,74 @@ class TestDecideAiPlugIn(unittest.TestCase):
         cust = {"name": "Test", "form": None}
         action, _r, _p = core.decide(cust, {"buy"}, None, None, None, {})
         self.assertNotEqual(action, "ai_reply")
+
+
+def _decide_ctx(expecting=None, text_months=None, text_server=None):
+    return {"has_key": False, "trial_key": False, "awaiting_slip": False,
+            "checking_slip": False, "slip_verified": False,
+            "expecting": expecting, "text_months": text_months,
+            "text_server": text_server, "months_ms": None,
+            "server_asked": None, "unpaid_credit": [],
+            "plan_fresh": False}
+
+
+class TestAiReplyThenAsk(unittest.TestCase):
+    """v1.2.6: off-topic while a buy choice is pending — the AI
+    answers first, then the pending question is re-asked once."""
+
+    def test_off_topic_months_pending(self):
+        cust = {"name": "Test", "form": None}
+        ctx = _decide_ctx(expecting="months")
+        action, replies, _p = core.decide(
+            cust, {"unknown"}, None, None, None, ctx)
+        self.assertEqual(action, "ai_reply_then_ask")
+        self.assertIn("နားမလည်လို့ပါခင်ဗျာ", replies[0])
+        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", replies[1])
+
+    def test_off_topic_server_pending(self):
+        cust = {"name": "Test", "form": None}
+        ctx = _decide_ctx(expecting="server")
+        action, replies, _p = core.decide(
+            cust, {"unknown"}, None, None, None, ctx)
+        self.assertEqual(action, "ai_reply_then_ask")
+        self.assertIn("နားမလည်လို့ပါခင်ဗျာ", replies[0])
+        self.assertIn("ဆာဗာလေး ရွေးပေးပါဗျ", replies[1])
+
+    def test_live_messages(self):
+        # The exact live-test messages (2026-12-03 21:54) that got
+        # the bare re-prompt on v1.2.5.
+        cust = {"name": "Test", "form": None}
+        for msg in ("ဗိုလ်ချုပ်အောင်ဆန်းကိုသိလား", "ပါးရိုက်မယ်"):
+            self.assertEqual(core.classify(msg), {"unknown"})
+            ctx = _decide_ctx(expecting="months")
+            action, _r, _p = core.decide(
+                cust, {"unknown"}, None, None, None, ctx)
+            self.assertEqual(action, "ai_reply_then_ask")
+
+    def test_swearing_still_rule_apology_not_ai(self):
+        # "လီးပါ" classifies as complaint — the RULE apology, never
+        # the AI layer. (Determined from the code 2026-12-03.)
+        self.assertEqual(core.classify("လီးပါ"), {"complaint"})
+        cust = {"name": "Test", "form": None}
+        ctx = _decide_ctx(expecting="months")
+        action, replies, _p = core.decide(
+            cust, {"complaint"}, None, None, None, ctx)
+        self.assertEqual(action, "reply_only")
+        self.assertIn("စိတ်ဆိုးနေတာ နားလည်ပါတယ်နော်", replies[0])
+
+    def test_valid_months_choice_proceeds_without_ai(self):
+        cust = {"name": "Test", "form": None}
+        ctx = _decide_ctx(expecting="months", text_months=2)
+        action, _r, _p = core.decide(
+            cust, core.classify("၂ လ"), 2, None, None, ctx)
+        self.assertEqual(action, "ask_server")
+
+    def test_valid_server_choice_proceeds_without_ai(self):
+        cust = {"name": "Test", "form": None, "months": 2}
+        ctx = _decide_ctx(expecting="server", text_server="SG")
+        action, _r, _p = core.decide(
+            cust, core.classify("SG"), 2, "SG", None, ctx)
+        self.assertEqual(action, "ask_slip")
 
 
 # ---- handler-level tests (fake Telegram objects) ------------------
@@ -252,6 +354,54 @@ class TestAiHandler(unittest.TestCase):
                 self._text(f"စကားအသစ် {i} ပြောချင်တယ်")
         hist = self._customer().get("talk_history", [])
         self.assertEqual(len(hist), 6)
+
+    def test_off_topic_mid_flow_ai_answer_then_reprompt(self):
+        # v1.2.6 live case (2026-12-03 21:54): off-topic while the
+        # bot waits for months — AI answers, then the months
+        # question is re-asked ONCE, and the flow state is kept.
+        handlers._customer(self.st, self.user)["expecting"] = "months"
+        ai_text = "ဗိုလ်ချုပ်အောင်ဆန်းဆိုတာ မြန်မာ့လွတ်လပ်ရေးဖခင်ကြီးပါဗျ 😊"
+        with mock.patch("bot.handlers.ai_reply", return_value=ai_text):
+            self._text("ဗိုလ်ချုပ်အောင်ဆန်းကိုသိလား")
+        self.assertEqual(self.bot.sent[-2][1], ai_text)
+        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[-1][1])
+        self.assertEqual(self._customer().get("expecting"), "months")
+
+    def test_off_topic_mid_flow_falls_back_when_ai_unavailable(self):
+        handlers._customer(self.st, self.user)["expecting"] = "months"
+        with mock.patch("bot.handlers.ai_reply", return_value=None):
+            self._text("ပါးရိုက်မယ်")
+        self.assertIn("နားမလည်လို့ပါခင်ဗျာ", self.bot.sent[-2][1])
+        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[-1][1])
+        self.assertEqual(self._customer().get("expecting"), "months")
+
+    def test_valid_months_choice_mid_flow_no_ai_call(self):
+        handlers._customer(self.st, self.user)["expecting"] = "months"
+        with mock.patch("bot.handlers.ai_reply") as m:
+            self._text("၂ လ")
+        m.assert_not_called()
+        joined = " ".join(t for _c, t, _k in self.bot.sent)
+        self.assertIn("SG", joined)
+        self.assertEqual(self._customer().get("expecting"), "server")
+
+    def test_waiting_slip_keeps_bare_reprompt(self):
+        # v1.2.6: while a slip is being checked, the pending buy
+        # question keeps its OLD bare re-prompt — no AI call, no
+        # extra text. The waiting path is untouched.
+        cust = handlers._customer(self.st, self.user)
+        cust["expecting"] = "months"
+        cust["checking_slip"] = True
+        update = _FakeUpdate(self.user, _FakeMessage(
+            text="ဗိုလ်ချုပ်အောင်ဆန်းကိုသိလား"))
+        with mock.patch("bot.handlers.ai_reply") as m:
+            answered = asyncio.run(handlers._answer_while_waiting(
+                update, self.ctx, self.st, self.user, cust,
+                {"unknown"}, "ဗိုလ်ချုပ်အောင်ဆန်းကိုသိလား",
+                None, None, None, None))
+        m.assert_not_called()
+        self.assertTrue(answered)
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[0][1])
 
 
 if __name__ == "__main__":

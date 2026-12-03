@@ -1,4 +1,4 @@
-"""AI talk layer (v1.2.5) — free Gemini, talk ONLY.
+"""AI talk layer (v1.2.6) — free Gemini, talk ONLY.
 
 The bot is a keyword machine; the user wants it to talk like a human
 (user 2026-12-03 18:37: "bot က လူလို သဘာဝကျအောင် ပြောနိုင်တဲ့ ai").
@@ -6,6 +6,14 @@ This module is the ONE place the AI plugs in: when classify() returns
 unknown, handlers ask Gemini for a natural reply. Everything else —
 key issue, swap, prices, slips, credit, troubleshooting, trials —
 stays 100% rule-based and never reaches this module.
+
+v1.2.6: the model moved from gemini-3.5-flash-lite to
+gemini-flash-lite-latest — 3.5-flash-lite stopped answering live
+(verified 2026-12-03: no reply within 30s from this VM, and the
+bot fell back to the dictated wording on a live "အေးပါ" test).
+gemini-flash-lite-latest answers the same prompt in ~1.5s with
+natural Burmese. The model is now env-configurable (GEMINI_MODEL)
+so the next switch is a VPS .env edit, not a rebuild.
 
 Safety rules (hard):
 - The key comes only from the GEMINI_API_KEY environment variable
@@ -25,13 +33,27 @@ import os
 import urllib.error
 import urllib.request
 
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest"
 # DO NOT use gemini-2.5-flash / gemini-2.5-flash-lite: Google returns
 # 404 "no longer available to new users" for this key (verified
-# 2026-12-03). gemini-3.5-flash-lite is verified working from this
-# VM. If it 503s, the caller falls back — never swap models here.
-GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
-              + GEMINI_MODEL + ":generateContent")
+# 2026-12-03). DO NOT use gemini-3.5-flash-lite either: it was the
+# v1.2.5 default and verified working, then stopped answering
+# (2026-12-03: no reply within 30s, live fallback on "အေးပါ").
+# gemini-flash-lite-latest is verified fast (~1.5s) from this VM.
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
+
+
+def gemini_model():
+    """The model to call: GEMINI_MODEL from the VPS .env, or the
+    default. Read at call time (never import time) so tests can
+    override it and the value always matches the live env. (A
+    .env edit itself still needs a bot restart to be re-read.)"""
+    return os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+
+
+def gemini_url():
+    """Full generateContent endpoint for the configured model."""
+    return GEMINI_API_BASE + gemini_model() + ":generateContent"
 AI_TIMEOUT_S = 10
 MAX_HISTORY_TURNS = 6
 MAX_REPLY_CHARS = 800
@@ -120,7 +142,7 @@ def ai_reply(text, history=None, _post=None):
             "systemInstruction": {"parts": [{"text": AI_SYSTEM}]},
         }
         post = _post or _post_json
-        resp = post(GEMINI_URL + "?key=" + key, payload, AI_TIMEOUT_S)
+        resp = post(gemini_url() + "?key=" + key, payload, AI_TIMEOUT_S)
         return _clean_reply(_extract_text(resp))
     except Exception:
         return None
