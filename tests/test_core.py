@@ -414,7 +414,9 @@ class TestFreshPlan111(unittest.TestCase):
         cust = {"name": "Test", "form": None}
         action, replies, _ = core.decide(
             cust, {"unknown"}, None, None, None, {})
-        self.assertEqual(action, "reply_only")
+        # v1.2.5: the fallback is now the "ai_reply" action (handlers
+        # try Gemini first, then send this same dictated text).
+        self.assertEqual(action, "ai_reply")
         self.assertIn("ဝယ်မလား", replies[0])
         self.assertNotIn("ဘယ်နှစ်လယူမလဲ", replies[0])
         self.assertNotIn("slip လေး ပို့ပေးနော်", replies[0])
@@ -916,7 +918,9 @@ class TestDecideV12(unittest.TestCase):
         cust = {"name": "Test", "form": None}
         action, replies, _p = core.decide(
             cust, {"unknown"}, 1, "SG", None, {"awaiting_slip": True})
-        self.assertEqual(action, "reply_only")
+        # v1.2.5: the fallback is now the "ai_reply" action (handlers
+        # try Gemini first, then send this same dictated text).
+        self.assertEqual(action, "ai_reply")
         self.assertNotIn("1 လ (SG)", replies[0])
         self.assertNotIn("slip လေး ပို့ပေးပါဗျ", replies[0])
 
@@ -1372,7 +1376,9 @@ class TestStalePlanV121(unittest.TestCase):
         action, replies, _ = core.decide(
             cust, {"unknown"}, 3, "SG", None,
             {"awaiting_slip": True, "slip_verified": True})
-        self.assertEqual(action, "reply_only")
+        # v1.2.5: the fallback is now the "ai_reply" action (handlers
+        # try Gemini first, then send this same dictated text).
+        self.assertEqual(action, "ai_reply")
         self.assertNotIn("3 လ (SG)", replies[0])
         self.assertNotIn("slip လေး ပို့ပေးပါဗျ", replies[0])
 

@@ -1177,8 +1177,11 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     """Decide what to do for one customer.
     Returns (action, replies, plan_hint) where action is one of:
       issue / ask_server / ask_months / ask_slip / reply_only / follow_up /
-      swap_ask / swap_issue / none.
-    plan_hint = (months, server) when an issue/swap is decided."""
+      swap_ask / swap_issue / ai_reply / none.
+    ai_reply (v1.2.5): the pure-unknown fallback — handlers try the
+    Gemini talk layer first and send replies[0] (the dictated
+    fallback) when the AI is unavailable. plan_hint = (months, server)
+    when an issue/swap is decided."""
     form = customer.get("form")
     f = form_of(form)
     head = f"{f} ရေ" if f else ""
@@ -1758,8 +1761,12 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # rotating fallback is replaced by the user's exact wording.
         # form ko/ma -> that address; no form -> the dictated
         # "အစ်ကို/အစ်မ" verbatim.)
+        # (v1.2.5: the action is "ai_reply" — handlers try the
+        # Gemini talk layer first and send this exact text when the
+        # AI is unavailable. The text itself is unchanged: the
+        # dictated fallback is still the safety net, never rotated.)
         addr = f if f else "အစ်ကို/အစ်မ"
-        return ("reply_only",
+        return ("ai_reply",
                 [f"ဟုတ် {addr} ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
                  f"ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
                  f"တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "

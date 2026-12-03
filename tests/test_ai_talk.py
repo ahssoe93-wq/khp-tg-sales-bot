@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""AI talk layer tests (v1.2.5) — free Gemini, talk only.
+
+Unit tests use a mocked Gemini transport: no key, no network, no
+real credential anywhere. The live call was verified from this VM
+with the connector helper (2026-12-03): gemini-3.5-flash-lite
+returns natural Burmese for a free-form message (the helper's own
+generate call; the raw check also showed the model can split one
+reply across several response parts, which _extract_text joins).
+
+Handler tests drive handlers.on_text with fake Telegram objects
+(same harness shape as tests/test_flow.py) and mock handlers.ai_reply.
+"""
+import asyncio
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from bot import ai_talk, handlers, state as state_mod  # noqa: E402
+from bot import sales_core as core  # noqa: E402
+
+FAKE_KEY = "test-key-not-real"
+
+
+def _resp(text=None, parts=None):
+    if parts is None:
+        parts = [{"text": text}] if text is not None else []
+    return {"candidates": [{"content": {"parts": parts}}]}
+
+
+def _fake_post(response=None, exc=None):
+    calls = []
+
+    def post(url, payload, timeout):
+        calls.append((url, payload, timeout))
+        if exc is not None:
+            raise exc
+        return response
+
+    post.calls = calls
+    return post
+
+
+class TestAiReply(unittest.TestCase):
+    def setUp(self):
+        self._env = mock.patch.dict(
+            os.environ, {"GEMINI_API_KEY": FAKE_KEY})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_success_returns_text_and_posts_to_flash_lite(self):
+        post = _fake_post(_resp("ဟုတ်ကဲ့ဗျ 😊 ကူညီပေးပါ့မယ်နော်။"))
+        out = ai_talk.ai_reply("ဖုန်းအသစ်လဲလိုက်လို့ ကီးလေး ပြန်ထည့်ရမလား",
+                               _post=post)
+        self.assertEqual(out, "ဟုတ်ကဲ့ဗျ 😊 ကူညီပေးပါ့မယ်နော်။")
+        self.assertEqual(len(post.calls), 1)
+        url, payload, timeout = post.calls[0]
+        self.assertEqual(url, ai_talk.GEMINI_URL + "?key=" + FAKE_KEY)
+        self.assertEqual(timeout, ai_talk.AI_TIMEOUT_S)
+        self.assertEqual(
+            payload["systemInstruction"]["parts"][0]["text"],
+            ai_talk.AI_SYSTEM)
+        self.assertIn("ဖုန်းအသစ်လဲလိုက်လို့",
+                      payload["contents"][0]["parts"][0]["text"])
+
+    def test_history_turns_go_in_the_prompt(self):
+        post = _fake_post(_resp("ရပါတယ်ဗျ 😊"))
+        history = [{"role": "user", "text": "ကီးလေး ဝယ်ချင်တယ်"},
+                   {"role": "bot", "text": "ဘယ်ဆာဗာ ယူမလဲနော်"}]
+        ai_talk.ai_reply("SG ယူမယ်", history, _post=post)
+        prompt = post.calls[0][1]["contents"][0]["parts"][0]["text"]
+        self.assertIn("Customer: ကီးလေး ဝယ်ချင်တယ်", prompt)
+        self.assertIn("Bot: ဘယ်ဆာဗာ ယူမလဲနော်", prompt)
+        self.assertIn("Customer: SG ယူမယ်", prompt)
+
+    def test_no_key_returns_none_without_calling(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_API_KEY", None)
+            post = _fake_post(_resp("hi"))
+            self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+            self.assertEqual(post.calls, [])
+
+    def test_empty_reply_returns_none(self):
+        self.assertIsNone(ai_talk.ai_reply("hi", _post=_fake_post(_resp(""))))
+        self.assertIsNone(ai_talk.ai_reply("hi", _post=_fake_post({})))
+
+    def test_multi_part_reply_is_joined(self):
+        # Live check 2026-12-03: the model can split one reply
+        # across parts — parts[0] alone ends mid-word.
+        post = _fake_post(_resp(parts=[{"text": "ဟုတ်ကဲ့ဗျ၊ "},
+                                       {"text": "ရပါတယ်နော် 😊"}]))
+        self.assertEqual(ai_talk.ai_reply("hi", _post=post),
+                         "ဟုတ်ကဲ့ဗျ၊ ရပါတယ်နော် 😊")
+
+    def test_link_or_key_in_reply_is_dropped(self):
+        for bad in ("ကီးလေးက ဒီမှာ ss://abc123 ပါ",
+                    "ကြည့်ပါ https://example.com/page",
+                    "group ကို t.me/khpgcpgroup မှာ ဝင်ပါ",
+                    "www.example.com မှာ ကြည့်ပါ"):
+            self.assertIsNone(ai_talk.ai_reply("hi", _post=_fake_post(
+                _resp(bad))), bad)
+
+    def test_overlong_reply_is_dropped(self):
+        self.assertIsNone(ai_talk.ai_reply(
+            "hi", _post=_fake_post(_resp("က" * 801))))
+
+    def test_api_error_returns_none(self):
+        post = _fake_post(exc=Exception("503 Service Unavailable"))
+        self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+
+    def test_ai_enabled(self):
+        self.assertTrue(ai_talk.ai_enabled())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_API_KEY", None)
+            self.assertFalse(ai_talk.ai_enabled())
+
+
+class TestDecideAiPlugIn(unittest.TestCase):
+    """v1.2.5: the pure-unknown fallback is the ai_reply action —
+    handlers try Gemini first, then send the same dictated text."""
+
+    def test_pure_unknown_is_ai_reply(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _p = core.decide(cust, {"unknown"}, None, None,
+                                          None, {})
+        self.assertEqual(action, "ai_reply")
+        self.assertEqual(
+            replies[0],
+            "ဟုတ် အစ်ကို/အစ်မ ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
+            "ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
+            "တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
+            "မေးလို့ရပါတယ်ခင်ဗျ။")
+
+    def test_greeting_still_gets_intro_not_ai(self):
+        cust = {"name": "Test", "form": None}
+        action, replies, _p = core.decide(cust, {"greeting"}, None, None,
+                                          None, {})
+        self.assertNotEqual(action, "ai_reply")
+        self.assertIn("KHP - 25 BOT", replies[0])
+
+    def test_buy_never_goes_to_ai(self):
+        cust = {"name": "Test", "form": None}
+        action, _r, _p = core.decide(cust, {"buy"}, None, None, None, {})
+        self.assertNotEqual(action, "ai_reply")
+
+
+# ---- handler-level tests (fake Telegram objects) ------------------
+
+class _FakeMessage:
+    def __init__(self, text=None, message_id=1):
+        self.text = text
+        self.photo = []
+        self.message_id = message_id
+
+    async def set_reaction(self, *args, **kwargs):
+        return None
+
+
+class _FakeBot:
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent.append((chat_id, text, kwargs))
+        return _FakeMessage(text=text, message_id=len(self.sent))
+
+
+class _FakeUser:
+    def __init__(self, uid=999001, first_name="Tester"):
+        self.id = uid
+        self.first_name = first_name
+        self.username = None
+
+
+class _FakeChat:
+    def __init__(self, uid):
+        self.id = uid
+
+
+class _FakeUpdate:
+    def __init__(self, user, message):
+        self.effective_user = user
+        self.effective_message = message
+        self.effective_chat = _FakeChat(user.id)
+
+
+class _FakeContext:
+    def __init__(self, bot, state):
+        self.bot = bot
+        self.bot_data = {"state": state}
+
+
+class TestAiHandler(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old = state_mod.STATE_PATH
+        state_mod.STATE_PATH = os.path.join(self.tmp, "state.json")
+        self.st = state_mod.load()
+        self.bot = _FakeBot()
+        self.user = _FakeUser()
+        self.ctx = _FakeContext(self.bot, self.st)
+
+    def tearDown(self):
+        state_mod.STATE_PATH = self._old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _text(self, text):
+        asyncio.run(handlers.on_text(
+            _FakeUpdate(self.user, _FakeMessage(text=text)), self.ctx))
+
+    def _customer(self):
+        return self.st["customers"][str(self.user.id)]
+
+    def test_unknown_uses_ai_reply(self):
+        msg = "ဖုန်းအသစ်လဲလိုက်လို့ ကီးလေး ပြန်ထည့်ရမလား"
+        self.assertEqual(core.classify(msg), {"unknown"})
+        ai_text = ("ဟုတ်ကဲ့ဗျ 😊 ဖုန်းအသစ်မှာ Outline app ထဲ "
+                   "ကီးအဟောင်းလေး ပြန်ထည့်ရင် ရပါတယ်ဗျ။")
+        with mock.patch("bot.handlers.ai_reply", return_value=ai_text):
+            self._text(msg)
+        self.assertEqual(self.bot.sent[-1][1], ai_text)
+        hist = self._customer().get("talk_history", [])
+        self.assertEqual(len(hist), 2)
+        self.assertEqual(hist[0], {"role": "user", "text": msg})
+        self.assertEqual(hist[1], {"role": "bot", "text": ai_text})
+
+    def test_unknown_falls_back_when_ai_unavailable(self):
+        with mock.patch("bot.handlers.ai_reply", return_value=None):
+            self._text("ထမ")
+        sent = self.bot.sent[-1][1]
+        self.assertIn("နားမလည်လို့ပါခင်ဗျာ", sent)
+        self.assertIn("ကီးလေး ဝယ်မလား", sent)
+
+    def test_rule_intent_never_calls_ai(self):
+        with mock.patch("bot.handlers.ai_reply") as m:
+            self._text("ဝယ်မယ်")
+            self._text("hi")
+        m.assert_not_called()
+        joined = " ".join(t for _c, t, _k in self.bot.sent)
+        self.assertIn("KHP - 25 BOT", joined)
+
+    def test_history_is_capped_at_six_turns(self):
+        with mock.patch("bot.handlers.ai_reply", return_value="ရပါတယ်ဗျ 😊"):
+            for i in range(5):
+                self._text(f"စကားအသစ် {i} ပြောချင်တယ်")
+        hist = self._customer().get("talk_history", [])
+        self.assertEqual(len(hist), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

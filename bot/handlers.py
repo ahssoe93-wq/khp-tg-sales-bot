@@ -9,6 +9,10 @@ Rules mirrored from the sales loop:
 - Send ONLY the key link, then a thank-you. Pin the key message.
 - React ❤️ to customer messages. Never use 👍.
 - Burmese, warm and polite, "ကျွန်တော်" never "ငါ".
+- AI talk layer (Gemini, v1.2.5) answers PURE-unknown messages
+  only — key issue, swap, prices, slips, credit, troubleshooting
+  and trials stay rule-based and never reach the AI. The dictated
+  fallback is the safety net when the AI is unavailable.
 - Times in Myanmar 12-hour (မနက်/နေ့လယ်/ညနေ/ည), never 24-hour.
 - A down server is "being UPDATED" — never "down/broken" to customers.
 - Never log full key links or passwords (tags only).
@@ -24,6 +28,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from . import panels, state as state_mod
+from .ai_talk import ai_reply
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
                      PLANS, TRIAL_LINKS)
 from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, classify,
@@ -1070,6 +1075,29 @@ HONEST_CHECKING_LINE = (
     "အတည်ပြုပြီးတာနဲ့ ကီးလေး ချက်ချင်း ပို့ပေးပါ့မယ်ဗျ။ ခနလေး စောင့်ပေးပါနော်။")
 
 
+async def _ai_answer(st, customer, text, fallback):
+    """Try the Gemini talk layer for a pure-unknown message; fall
+    back to the dictated wording when the AI is unavailable (no key
+    set, API error, timeout, unsafe reply). Never raises. The last
+    few turns live in customer["talk_history"] (max 6, text only,
+    capped per turn) so the AI sees context. The AI call runs in a
+    thread (run_in_executor, not to_thread — the VPS Python may be
+    3.8, where to_thread does not exist)."""
+    history = [t for t in (customer.get("talk_history") or [])
+               if isinstance(t, dict)][-6:]
+    reply = None
+    try:
+        loop = asyncio.get_running_loop()
+        reply = await loop.run_in_executor(None, ai_reply, text, history)
+    except Exception:
+        reply = None
+    history = history + [{"role": "user", "text": (text or "")[:500]}]
+    if reply:
+        history.append({"role": "bot", "text": reply[:500]})
+    customer["talk_history"] = history[-6:]
+    return reply or fallback
+
+
 async def _answer_while_waiting(update, context, st, user, customer,
                                 intents, text, months, server,
                                 text_months, text_server,
@@ -1092,6 +1120,13 @@ async def _answer_while_waiting(update, context, st, user, customer,
                       text_server)
     action, replies, _hint = decide(customer, intents, months, server,
                                     None, ctx)
+    if action == "ai_reply":
+        # Pure unknown while waiting: try the AI talk layer, fall
+        # back to the dictated wording — same as the main path.
+        await _send(update, context, await _ai_answer(
+            st, customer, text, replies[0] if replies else ""))
+        state_mod.save(st)
+        return True
     if action not in ("reply_only", "follow_up") or not replies:
         return False
     for r in replies:
@@ -1424,6 +1459,11 @@ async def on_text(update, context):
                 await _start_change(update, context, st, user, customer)
         else:
             await _start_change(update, context, st, user, customer)
+    elif action == "ai_reply":
+        # Pure unknown: the AI talk layer answers in natural
+        # Burmese; the dictated fallback is the safety net.
+        await _send(update, context, await _ai_answer(
+            st, customer, text, replies[0] if replies else ""))
     else:
         for r in replies:
             await _send(update, context, r)
