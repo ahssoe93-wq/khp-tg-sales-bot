@@ -51,7 +51,8 @@ from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
                          swap_thank_you,
                          thank_you, credit_thank_you, server_down_message,
                          server_fixed_message, txn_counts, used_txns,
-                         qr_tid)
+                         _txn_numbers_near,
+                         qr_available, qr_tid)
 
 log = logging.getLogger("khp_bot")
 
@@ -424,9 +425,19 @@ async def _escalate(update, context, st, user, customer, reason,
             caption += f"\ntxns={','.join(slip_ocr['txns'])}"
         if slip_ocr.get("txn_complete"):
             caption += f" complete={slip_ocr['txn_complete']}"
+        # (v1.2.13) The OCR line as read — the owner sees exactly
+        # what the bot extracted, so a mangled txn line is
+        # diagnosable from this chat alone. Shown when no complete
+        # txn was found.
+        if slip_ocr.get("diag_line") and not slip_ocr.get("txn_complete"):
+            caption += f"\ndiag: {slip_ocr['diag_line']}"
     caption += f"\n\n/ok {pid} SG 3 — ကီးထုတ်ပေးရန်\n/no {pid} — မထုတ်ပါ"
-    caption += ("\n\n⏳ ဝယ်သူ စောင့်နေပါတယ် — /ok နှိပ်ပေးရင် ကီးလေး "
-                "ထုတ်ပေးပါ့မယ်။")
+    # (v1.2.13) Neutral: the old line pushed /ok only — on a slip
+    # the bot could not verify, that steered the owner into
+    # approving an unverified duplicate (live 2026-12-04 01:21).
+    caption += ("\n\n⏳ ဝယ်သူ စောင့်နေပါတယ် — စစ်ပြီးရင် /ok နဲ့ "
+                "ထုတ်ပေးလို့ရသလို၊ /no နဲ့ မထုတ်ဘူးလို့လည်း "
+                "ပြောလို့ရပါဗျ။")
     try:
         if photo_path and os.path.exists(photo_path):
             await context.bot.send_photo(chat_id=OWNER_ID, photo=open(
@@ -497,8 +508,11 @@ async def _fraud_reject(update, context, st, user, customer, ocr, path,
                           slip_ocr=ocr, photo_path=path)
     await _alert_owner(context, st, user.id, customer,
                        kind, f"slip #{pid} — {reason}",
-                       f"/pending ထဲ ထည့်ထားတယ် — /ok {pid} SG 3 နှိပ်ပေးရင် "
-                       f"ကီးထုတ်ပေးပါ့မယ်")
+                       # (v1.2.13) Neutral, no /ok promise: a hard
+                       # verdict cannot be /ok'd anyway (v1.2.12),
+                       # and /no is the right way to close it.
+                       f"/pending ထဲ ထည့်ထားတယ် — /no {pid} နဲ့ "
+                       f"ပိတ်ပေးပါဗျ")
     if _note_failed_slip(st, user.id) == 3:
         await _alert_owner(context, st, user.id,
                            customer, "repeat_fail",
@@ -763,6 +777,9 @@ async def cmd_version(update, context):
                 f"• seed txns: {seed_line}\n"
                 f"• runtime txns: {runtime_line}\n"
                 f"• state ထဲ ထုတ်ပြီးသား ကီး: {counts['state']}\n"
+                # (v1.2.13) QR decoding needs OpenCV on the VPS —
+                # False means qr=none for EVERY slip, however clear.
+                f"• QR decode: {'✅ ရပါတယ်' if qr_available() else '❌ မရပါ (cv2 မရှိ)'}\n"
                 f"• uptime: {uptime}")
 
 
@@ -774,8 +791,9 @@ async def _boot_check(app):
     2026-12-04 00:54: a fourth key for one payment)."""
     st = app.bot_data["state"]
     counts = txn_counts(st)
-    log.info("boot: bot v%s seed=%s runtime=%s state_keys=%s",
-             VERSION, counts["seed"], counts["runtime"], counts["state"])
+    log.info("boot: bot v%s seed=%s runtime=%s state_keys=%s qr=%s",
+             VERSION, counts["seed"], counts["runtime"], counts["state"],
+             "on" if qr_available() else "MISSING(cv2)")
     if not counts["seed_ok"]:
         log.error("boot: used-txn seed MISSING/EMPTY (%s) — duplicate "
                   "slips will NOT be caught", counts["seed_error"])
@@ -1849,8 +1867,10 @@ async def on_photo(update, context):
     ocr["txns"] = sorted(all_txns)
     ocr["txn_complete"] = sorted(complete)[0] if complete else None
     # Near-match, computed once for gate (6): a one-digit OCR
-    # misread of a known txn (v1.2.11 — see find_near).
-    near = find_near(all_txns, used_txns(st))
+    # misread of a known txn (v1.2.11 — see find_near), including
+    # a digit dropped/inserted (v1.2.13 — near-length runs).
+    near = find_near(all_txns | _txn_numbers_near(ocr.get("raw_text")),
+                     used_txns(st))
     # (1) Bare QR: a decodable QR but no printed amount / recipient /
     # date. The QR payload carries NO amount, so it cannot verify a
     # payment on its own — keep the tid for later matching and ask
@@ -1960,8 +1980,9 @@ async def on_photo(update, context):
                 context, st, user.id, customer,
                 "pending",
                 f"slip #{pid} — ကီး {len(parts)} ခုစာ ငွေတစ်ခါတည်း လွှဲထားတယ်",
-                f"/pending ထဲ ထည့်ထားတယ် — /ok {pid} SG 3 နှိပ်ပေးရင် "
-                f"ကီးထုတ်ပေးပါ့မယ်")
+                f"/pending ထဲ ထည့်ထားတယ် — /ok {pid} SG 3 နဲ့ "
+                f"ထုတ်ပေးလို့ရသလို၊ /no {pid} နဲ့ မထုတ်ဘူးလို့လည်း "
+                f"ပြောလို့ရပါဗျ")
             customer["checking_slip"] = False
             await _send(update, context,
                         "ကီး ၂ ခုစာ ဖြစ်နေလို့ ပိုင်ရှင်ကို စစ်ခိုင်းထားပါတယ်ဗျ — "
@@ -1994,10 +2015,14 @@ async def on_photo(update, context):
                 "bad_amount",
                 f"ငွေပမာဏ {ocr['amount_ks']:,} ကျပ် — plan နဲ့ မကိုက်",
                 "slip လေး /pending ထဲ ထည့်ထားတယ် — စစ်ပေးပါဗျ")
+        # (v1.2.13) The buyer is told plainly the OWNER is
+        # verifying the slip — the old line promised a key ("ရတာနဲ့
+        # ကီးလေး ပို့ပေးပါ့မယ်") while the slip sat undecided, so
+        # from the buyer's side the bot went silent after the ack.
         await _send(update, context,
                     "slip လေး လက်ခံရရှိပါပြီဗျ၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏\n\n"
-                    "စစ်ပေးနေပါတယ်ဗျ၊ ခဏလေးစောင့်ပေးနော် — ရတာနဲ့ "
-                    "ကီးလေး ပို့ပေးပါ့မယ်ဗျ။")
+                    "ပိုင်ရှင် ကိုယ်တိုင် စစ်ပေးနေပါတယ်ဗျ — အတည်ပြုပြီးတာနဲ့ "
+                    "ကီးလေး ချက်ချင်း ပို့ပေးပါ့မယ်၊ ခဏလေးစောင့်ပေးနော်။")
         pid = await _escalate(update, context, st, user, customer,
                               ("NEAR-MATCH TXN "
                                f"{sorted(near)[0]} — possible OCR misread "
@@ -2014,8 +2039,12 @@ async def on_photo(update, context):
         await _alert_owner(context, st, user.id,
                            customer, "pending",
                            f"slip #{pid} စစ်မရလို့ /pending ထဲ ထည့်ထားတယ်",
-                           f"/ok {pid} SG 3 နှိပ်ပေးရင် ကီးလေး ထုတ်ပေးပါ့မယ် — "
-                           f"ဝယ်သူ စောင့်နေပါတယ်")
+                           # (v1.2.13) Neutral — the old line pushed
+                           # /ok on a slip the bot could not verify.
+                           # Both commands are named concretely.
+                           f"ဝယ်သူ စောင့်နေပါတယ် — /ok {pid} SG 3 နဲ့ "
+                           f"ထုတ်ပေးလို့ရသလို၊ /no {pid} နဲ့ မထုတ်ဘူးလို့လည်း "
+                           f"ပြောလို့ရပါဗျ")
         state_mod.save(st)
         return
     # (7) Everything passes — issue the key at once, same handling.
@@ -2189,13 +2218,31 @@ async def pending_job(context):
             continue
         p["renotified"] = True
         changed = True
+        # (v1.2.13) The nag NEVER pushes /ok alone. The old text
+        # ("... /ok N SG 3 လို့ အတည်ပြုပေးပါဗျ") steered the owner
+        # into approving a slip the bot could not verify (live
+        # 2026-12-04 01:21: the nag pushed /ok 19 on a no-txn
+        # duplicate). The reminder stays — v1.2 ordered it so an
+        # unclear slip never sits unnoticed — but it names /no as
+        # well as /ok, and when the slip is unverified (no-txn /
+        # near / hard fraud) it says so plainly and /no is the
+        # safe answer when unsure.
+        verdict, _detail = check_slip_fraud(
+            p.get("ocr") or {}, used_txns(st))
+        unverified = verdict in ("no_txn", "near", "reused",
+                                 "qr_mismatch", "qr_date_mismatch",
+                                 "qr_expired")
+        nag = (f"⏰ /pending ထဲ slip တစ်ခု ၁၀ မိနစ်ကျော် "
+               f"စောင့်နေပါပြီ — {p.get('name', '')} "
+               f"(Slip #{p['id']})")
+        if unverified:
+            nag += (" — ဒီ slip ကို bot က စစ်မရခဲ့ဘူးဗျ (txn မပါတာ / "
+                    "နံပါတ် မကိုက်တာဖြစ်နိုင်တယ်)၊ ပုံကို ကြည့်ပြီး "
+                    "ဆုံးဖြတ်ပေးပါဗျ")
+        nag += (f" — /ok {p['id']} SG 3 နဲ့ ထုတ်ပေးလို့ရသလို၊ "
+                f"/no {p['id']} နဲ့ မထုတ်ဘူးလို့လည်း ပြောလို့ရပါဗျ 🙏")
         try:
-            await context.bot.send_message(
-                chat_id=OWNER_ID,
-                text=f"⏰ /pending ထဲ slip တစ်ခု ၁၀ မိနစ်ကျော် "
-                     f"စောင့်နေပါပြီ — {p.get('name', '')} "
-                     f"(Slip #{p['id']}) — "
-                     f"/ok {p['id']} SG 3 လို့ အတည်ပြုပေးပါဗျ 🙏")
+            await context.bot.send_message(chat_id=OWNER_ID, text=nag)
         except Exception:
             pass
     if changed:

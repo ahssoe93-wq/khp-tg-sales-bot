@@ -1619,12 +1619,20 @@ class TestV1211(unittest.TestCase):
 
     # ---- slip_txn_sets -------------------------------------------
     def test_slip_txn_sets_fragments_vs_complete(self):
-        # A KBZPay slip whose OCR split the txn: fragments only.
-        ocr = {"raw_text": "KBZPay 0100435407 1028280707",
+        # A KBZPay slip whose OCR split the txn across LINES:
+        # fragments only (line-joining in v1.2.13 is per-line).
+        ocr = {"raw_text": "KBZPay 0100435407\n1028280707",
                "qr_text": None, "recipient": "U Aung Hein Soe"}
         complete, frags = core.slip_txn_sets(ocr)
         self.assertEqual(complete, set())
         self.assertEqual(frags, {"0100435407", "1028280707"})
+        # The SAME split on ONE line is reconstructed into the
+        # whole txn (v1.2.13: live 2026-12-04 01:18 — the clear
+        # slip's txn line had no 10-digit run at all).
+        ocr = {"raw_text": "KBZPay 0100435407 1028280707",
+               "qr_text": None, "recipient": "U Aung Hein Soe"}
+        complete, frags = core.slip_txn_sets(ocr)
+        self.assertEqual(complete, {"01004354071028280707"})
         # A Wave slip's 10-digit txn IS complete.
         wave = {"raw_text": "Wave 3521904479", "qr_text": None,
                 "recipient": "Than Zaw Oo"}
@@ -1812,10 +1820,12 @@ class TestCheckSlipFraudV1212(unittest.TestCase):
         self.assertEqual(detail, self.KNOWN)
 
     def test_no_txn_fragments_only_fresh(self):
-        # Fragments of a FRESH txn: no complete txn, no reuse —
-        # suspicion, never auto-issue.
+        # Fragments of a FRESH txn on SEPARATE lines (line-joining
+        # in v1.2.13 reconstructs a same-line split into the whole
+        # txn, so fragments-only now means split across lines):
+        # no complete txn, no reuse — suspicion, never auto-issue.
         verdict, detail = core.check_slip_fraud(
-            self._ocr("0100999888 7777666555"), self._used())
+            self._ocr("0100999888\n7777666555"), self._used())
         self.assertEqual(verdict, "no_txn")
         self.assertIn("0100999888", detail)
 
@@ -1843,3 +1853,98 @@ class TestCheckSlipFraudV1212(unittest.TestCase):
             self._ocr("01009998887776665555"), self._used())
         self.assertEqual(verdict, "ok")
         self.assertEqual(detail, "")
+
+class TestExtractionV1213(unittest.TestCase):
+    """v1.2.13 — live 2026-12-04 01:18: the clear KBZPay slip
+    (Kyaw Myo Lynn, txn 01004354071028280707) escalated on v1.2.12
+    as 'NO TXN EXTRACTED — qr=none' even though OCR read
+    amount/date/recipient fine. Root causes, both proven on the
+    fragment fixture: (1) ocr_slip stopped after the FIRST
+    confident variant, which had split the txn, never trying the
+    variants that read it whole; (2) _txn_numbers only accepted
+    exactly-10/20 digit runs, so any other split lost the txn."""
+
+    FRAGMENT = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "test_slip_screenshot_fragment.jpg")
+    TELEGRAM = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "test_slip_telegram.jpg")
+    KNOWN = "01004354071028280707"  # Kyaw Myo Lynn, in the seed
+
+    def _used(self):
+        return core.used_txns({"issued_keys": []})
+
+    def test_fragment_fixture_yields_complete_txn(self):
+        # The live slip: thresh160 splits the txn, but gray /
+        # adaptive / psm11 read it whole — the union must carry
+        # the complete txn, and the fraud verdict must be REUSED
+        # (not an escalation for "no txn").
+        r = core.ocr_slip(self.FRAGMENT)
+        self.assertEqual(r.get("txn_complete"), self.KNOWN)
+        self.assertIn(self.KNOWN, r.get("txns", []))
+        complete, _frags = core.slip_txn_sets(r)
+        self.assertIn(self.KNOWN, complete)
+        verdict, detail = core.check_slip_fraud(r, self._used())
+        self.assertEqual(verdict, "reused")
+        self.assertEqual(detail, self.KNOWN)
+
+    def test_telegram_compressed_slip(self):
+        # The Hein Htet slip as Telegram delivers it (longest side
+        # 1280, JPEG q80): the txn AND the QR must both survive.
+        r = core.ocr_slip(self.TELEGRAM)
+        self.assertEqual(r.get("amount_ks"), 10000)
+        self.assertEqual(r.get("recipient"), "U Aung Hein Soe")
+        self.assertTrue(r.get("confident"))
+        self.assertEqual(r.get("txn_complete"),
+                         "01004354071013373137")
+        self.assertEqual(r.get("qr_check"), "match")
+        payload = core._qr_payload(r.get("qr_text"))
+        self.assertEqual(payload.get("tid"), "01004354071013373137")
+
+    def test_line_join_split_txn(self):
+        # A 20-digit txn split into lengths other than 10+10 is
+        # reconstructed from the line's digit groups.
+        self.assertIn(
+            self.KNOWN,
+            core._txn_numbers_ocr(
+                "လုပ်ဆောင်မှုအမှတ် 0100435407102 8280707"))
+        self.assertIn(
+            self.KNOWN,
+            core._txn_numbers_ocr("sk : 0100435407 1028280707"))
+        # The date line (14 digits) and amount line (7) can never
+        # join into a txn candidate.
+        self.assertEqual(
+            core._txn_numbers_ocr("03/12/2026 10:59:44"), set())
+        self.assertEqual(
+            core._txn_numbers_ocr("-10,000.00 Ks"), set())
+
+    def test_near_one_digit_dropped(self):
+        # A 19-digit read of a known 20-digit txn (one digit
+        # dropped by OCR) is a NEAR match — escalate, never issue.
+        err = "0100435407102828070"  # KNOWN minus the final 7
+        self.assertIn(self.KNOWN, core.find_near({err}, self._used()))
+        verdict, detail = core.check_slip_fraud(
+            {"amount_ks": 10000, "date": "03/12/2026",
+             "recipient": "U Aung Hein Soe", "raw_text": err,
+             "confident": True, "qr_text": None, "qr_check": "none",
+             "qr_date": None, "qr_date_mismatch": False,
+             "qr_expired": False}, self._used())
+        self.assertEqual(verdict, "near")
+        self.assertEqual(detail, self.KNOWN)
+
+    def test_qr_available(self):
+        # QR decoding must be possible in the bot environment —
+        # False on the VPS would mean qr=none for every slip.
+        self.assertTrue(core.qr_available())
+
+    def test_decode_qr_telegram_compressed(self):
+        self.assertIsNotNone(core.decode_qr(self.TELEGRAM))
+        payload = core._qr_payload(core.decode_qr(self.TELEGRAM))
+        self.assertEqual(payload.get("tid"), "01004354071013373137")
+
+    def test_diag_line_shows_txn_line_as_read(self):
+        r = core.ocr_slip(self.FRAGMENT)
+        # The diagnostic line is the txn line as thresh160 read it
+        # (fragments) — the owner sees what the bot actually read.
+        self.assertIn("0100435407", r.get("diag_line", ""))

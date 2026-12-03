@@ -9,6 +9,7 @@ bot is event-driven (one update at a time) instead of polling dialogs.
 import calendar
 import datetime
 import json
+import logging
 import os
 import random
 import re
@@ -18,6 +19,8 @@ import subprocess
 import unicodedata
 
 from .config import AMOUNT_TO_MONTHS, GB, PLANS
+
+log = logging.getLogger("khp_bot")
 
 MM = datetime.timezone(datetime.timedelta(hours=6, minutes=30))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -258,20 +261,37 @@ def ocr_slip(path):
     # — the QR alone gives a txn number to check for reuse.
     out["qr_text"] = decode_qr(path)
     out["qr_check"] = "none"
-    # Try the preprocessing variants in order, keeping the best result
-    # — and stop as soon as one is confident, so a clean slip costs
-    # exactly one tesseract run, as before.
+    # Try the preprocessing variants in order, keeping the best result.
+    # v1.2.13: NO early stop on amount+recipient alone. Live
+    # 2026-12-04 01:18 the first variant read amount/date/recipient
+    # fine but mangled the txn line (no 10-digit run at all) — and
+    # the loop stopped there, never trying the variants that read
+    # the txn whole (proven on the fragment fixture: thresh160
+    # splits the txn, gray/adaptive/psm11 read it whole). Run every
+    # variant, merge txn candidates across all of them, and stop
+    # early ONLY when a variant is confident AND a complete txn
+    # (or the QR tid, decoded before OCR) is already in hand.
+    qr_tid_known = qr_tid(out.get("qr_text"))
     best = None
     best_score = -1.0
     best_text = ""
+    all_cands = set()
     gen = _ocr_variant_texts(path)
     for _name, text in gen:
         parsed = _parse_ocr_text(text)
+        cands = _txn_numbers_ocr(text)
+        all_cands |= cands
         score = _score_parsed(parsed, len(text))
+        complete_here = {c for c in cands if len(c) == 20}
+        if complete_here:
+            score += 6
+        elif cands:
+            score += 2
         if score > best_score:
             best, best_score, best_text = parsed, score, text
         if parsed["amount_ks"] in AMOUNT_TO_MONTHS \
-                and parsed["recipient"]:
+                and parsed["recipient"] \
+                and (qr_tid_known or complete_here):
             gen.close()
             break
     if best is None:
@@ -280,6 +300,7 @@ def ocr_slip(path):
         try:
             best_text = _run_tesseract(path, 6)
             best = _parse_ocr_text(best_text)
+            all_cands |= _txn_numbers_ocr(best_text)
         except Exception:
             best = {"amount_ks": None, "date": None, "recipient": None,
                     "norm_text": ""}
@@ -289,6 +310,14 @@ def ocr_slip(path):
     out["recipient"] = best["recipient"]
     out["raw_text"] = best_text.translate(MYA_DIGITS)
     norm_text = best["norm_text"]
+    # The txn union across ALL variants (v1.2.13): the fraud check
+    # sees a txn if ANY variant read it — on_photo's stored
+    # txns/txn_complete come from here via slip_txns/slip_txn_sets.
+    out["txns"] = sorted(all_cands)
+    complete_all = {c for c in all_cands if len(c) == 20}
+    out["txn_complete"] = (sorted(complete_all)[0]
+                           if complete_all else None)
+    out["diag_line"] = _diag_line(out["raw_text"])
     out["confident"] = (out["amount_ks"] in AMOUNT_TO_MONTHS
                         and out["recipient"] is not None)
     # ---- QR cross-check (user order 2026-12-03 01:40) ----
@@ -300,7 +329,10 @@ def ocr_slip(path):
     # on this slip alone, queue it for vision check.
     qr_text = out.get("qr_text")
     qr_txns = _qr_txn_numbers(qr_text)
-    ocr_txns = _txn_numbers(norm_text)
+    # The txn union across variants (v1.2.13), not just the best
+    # variant's text — the QR cross-check must see a txn any
+    # variant read, or a matching QR is misreported as "qr_only".
+    ocr_txns = _txn_numbers(norm_text) | all_cands
     if qr_text is None:
         out["qr_check"] = "none"
     elif qr_txns and ocr_txns:
@@ -360,6 +392,16 @@ def ocr_slip(path):
     if expired:
         out["qr_expired"] = True
         out["confident"] = False
+    # Diagnostic (v1.2.13): the full raw OCR text + QR result go to
+    # the bot log — the next extraction failure is diagnosable
+    # from the log, not guesswork. Logged here, at the end, so
+    # qr_check / confident are final.
+    log.info("slip ocr %s: amount=%s date=%s recip=%s qr=%s "
+             "qr_check=%s txns=%s diag=%r raw=%r",
+             os.path.basename(path), out["amount_ks"],
+             out["date"], out["recipient"],
+             bool(out.get("qr_text")), out["qr_check"],
+             out["txns"], out["diag_line"], out["raw_text"][:500])
     return out
 
 
@@ -581,9 +623,14 @@ def count_escalations_today(data_dir, today_ddmmyyyy):
 
 
 def slip_txns(ocr):
-    """All txn numbers found in one OCR'd slip (QR tid first)."""
+    """All txn numbers found in one OCR'd slip (QR tid first).
+    Includes the union of txn candidates ocr_slip collected across
+    ALL OCR variants (ocr["txns"]) — a single variant's raw_text
+    may have mangled the txn line while another read it whole
+    (v1.2.13: the old early-stop kept only the first variant)."""
     qr = _qr_txn_numbers(ocr.get("qr_text"))
-    oc = _txn_numbers(ocr.get("raw_text"))
+    oc = _txn_numbers_ocr(ocr.get("raw_text"))
+    oc |= {str(t) for t in (ocr or {}).get("txns") or []}
     return qr, oc
 
 
@@ -595,6 +642,58 @@ def _txn_numbers(text):
         if len(d) in (10, 20):
             out.add(d)
     return out
+
+
+def _txn_numbers_ocr(text):
+    """Txn candidates from OCR text: the plain digit runs, PLUS a
+    20-digit txn OCR split across a space. Live 2026-12-04 01:18:
+    the clear KBZPay slip read amount/date/recipient fine but the
+    txn line came back with NO 10-digit run at all — the 20-digit
+    number was split into lengths other than 10+10, and the old
+    run-only filter dropped every piece. Per line, the digit
+    groups are joined: exactly 20 digits starting with 0100
+    (KBZPay) or exactly 10 digits (Wave / KBZPay fragment) is a
+    candidate. The date line joins to 14 digits and the amount
+    line to 7, so neither can false-fire; the 0100 prefix guards
+    the 20-digit join against a random scatter of digits."""
+    out = _txn_numbers(text)
+    for line in (text or "").splitlines():
+        groups = re.findall(r"\d+", line)
+        if not groups:
+            continue
+        joined = "".join(groups)
+        if len(joined) == 20 and joined.startswith("0100"):
+            out.add(joined)
+        elif len(joined) == 10:
+            out.add(joined)
+    return out
+
+
+def _txn_numbers_near(text):
+    """Digit runs of near-txn length (18-22 digits, not 20) — a
+    20-digit txn OCR-read with one digit dropped or inserted.
+    Only ever used for the NEAR check (find_near): they must never
+    reach find_reused, where a 19-digit prefix of a known txn
+    would false-fire as a definitive reuse (two consecutive
+    KBZPay payments can share 19 digits)."""
+    out = set()
+    for d in re.findall(r"\d{18,22}", text or ""):
+        if len(d) != 20:
+            out.add(d)
+    return out
+
+
+def _diag_line(text):
+    """The raw-OCR line with the most digit characters (usually the
+    txn line as the bot read it), truncated — the escalation
+    caption shows it so the owner sees exactly what the bot read
+    (v1.2.13 diagnostic)."""
+    best_line, best_n = "", -1
+    for line in (text or "").splitlines():
+        n = sum(ch.isdigit() for ch in line)
+        if n > best_n:
+            best_line, best_n = line, n
+    return best_line.strip()[:80] if best_n > 0 else ""
 
 
 def _qr_txn_numbers(qr_text):
@@ -634,7 +733,8 @@ def slip_txn_sets(ocr):
     issued for one payment). Fragments are NEVER a payment txn —
     they are only evidence for the reuse check."""
     qr = _qr_txn_numbers(ocr.get("qr_text"))
-    oc = _txn_numbers(ocr.get("raw_text"))
+    oc = _txn_numbers_ocr(ocr.get("raw_text"))
+    oc |= {str(t) for t in (ocr or {}).get("txns") or []}
     complete = set(qr)
     fragments = set()
     for d in oc:
@@ -694,8 +794,10 @@ def _hamming(a, b):
 
 def find_near(candidates, used, max_dist=2):
     """Known txns within `max_dist` digit changes of a candidate
-    (same length only): a one-digit OCR misread of a re-sent slip.
-    NOT a reuse — KBZPay txn ids share long prefixes and
+    (same length), or one digit inserted/dropped (v1.2.13: OCR
+    dropping a single digit from a 20-digit txn is common — a
+    19-digit read of a known txn is a possible misread of THAT
+    payment). NOT a reuse — KBZPay txn ids share long prefixes and
     sequence, so a near neighbour can be a genuinely different
     payment. A near match must ESCALATE for a human look, never
     auto-issue and never auto-reject."""
@@ -706,6 +808,13 @@ def find_near(candidates, used, max_dist=2):
         for u in used:
             if len(u) == len(c) and _hamming(c, u) <= max_dist:
                 out.add(u)
+            elif abs(len(u) - len(c)) == 1:
+                # One digit dropped or inserted by OCR: the shorter
+                # is the longer with exactly one character removed.
+                long, short = (u, c) if len(u) > len(c) else (c, u)
+                if any(long[:i] + long[i + 1:] == short
+                       for i in range(len(long))):
+                    out.add(u)
     return out
 
 
@@ -763,7 +872,8 @@ def check_slip_fraud(ocr, used):
         return "qr_mismatch", ""
     if ocr.get("qr_date_mismatch"):
         return "qr_date_mismatch", ""
-    near = find_near(cands, used)
+    near = find_near(
+        cands | _txn_numbers_near(ocr.get("raw_text")), used)
     if near:
         return "near", str(sorted(near)[0])
     complete, fragments = slip_txn_sets(ocr)
@@ -772,13 +882,27 @@ def check_slip_fraud(ocr, used):
     return "ok", ""
 
 
+def qr_available():
+    """Whether QR decoding can run at all (OpenCV importable).
+    False on the VPS means qr=none for EVERY slip, however clear
+    — surfaced on /version and the boot log so it is visible from
+    the chat instead of silently failing."""
+    try:
+        import cv2  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def decode_qr(path):
-    """Decode any QR code in a slip photo with OpenCV.
+    """Decode any QR code in a slip photo.
     Returns the decoded text, or None when no QR is found/decodable.
-    Tries the full image, then a 2x upscale, then the bottom strip
-    (where KBZPay/Wave receipts print the QR) at 2x/3x — the QR is
-    small on a full receipt photo and the plain full-image try
-    usually fails."""
+    Tries the full image, upscales, Otsu/inverted variants, bottom
+    strips (where KBZPay/Wave receipts print the QR), multi-decode,
+    and pyzbar when installed — the QR is small on a full receipt
+    photo and the plain full-image try usually fails (live
+    2026-12-04: the clear slip decoded no QR at all, qr=none,
+    while OCR read the rest of the receipt fine)."""
     try:
         import cv2
     except ImportError:
@@ -789,18 +913,59 @@ def decode_qr(path):
             return None
         det = cv2.QRCodeDetector()
         h, _w = img.shape[:2]
-        frames = [img,
-                  cv2.resize(img, None, fx=2, fy=2,
-                             interpolation=cv2.INTER_CUBIC)]
-        for frac in (0.60, 0.70):
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+        def _tries(frame):
+            data, _pts, _ = det.detectAndDecode(frame)
+            if data:
+                return data
+            try:
+                _ok, datas, _p, _s = det.detectAndDecodeMulti(frame)
+                if datas:
+                    for d in datas:
+                        if d:
+                            return d
+            except Exception:
+                pass
+            return None
+
+        frames = [img, gray]
+        for fx in (2, 3):
+            frames.append(cv2.resize(img, None, fx=fx, fy=fx,
+                                     interpolation=cv2.INTER_CUBIC))
+        # Otsu threshold — JPEG artefacts on a small QR — plus its
+        # inverse (a dark QR on a light receipt inverts cleanly).
+        try:
+            _t, otsu = cv2.threshold(gray, 0, 255,
+                                     cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            frames.append(cv2.resize(otsu, None, fx=2, fy=2,
+                                     interpolation=cv2.INTER_NEAREST))
+            frames.append(cv2.bitwise_not(otsu))
+        except Exception:
+            pass
+        for frac in (0.55, 0.65, 0.75):
             strip = img[int(h * frac):, :]
             for fx in (2, 3):
                 frames.append(cv2.resize(strip, None, fx=fx, fy=fx,
                                          interpolation=cv2.INTER_CUBIC))
         for frame in frames:
-            data, _pts, _ = det.detectAndDecode(frame)
+            try:
+                data = _tries(frame)
+            except Exception:
+                continue
             if data:
                 return data
+        # pyzbar (a different decoder) when installed — guarded,
+        # the VPS may not have libzbar.
+        try:
+            from pyzbar.pyzbar import decode as _zbar_decode
+            for code in _zbar_decode(gray):
+                try:
+                    return code.data.decode("utf-8")
+                except Exception:
+                    continue
+        except Exception:
+            pass
     except Exception:
         return None
     return None

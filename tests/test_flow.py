@@ -1588,10 +1588,12 @@ class TestFragmentedTxnV1211(FlowTestCase):
                             for t in self._customer_texts()))
 
     def test_fragments_only_fresh_txn_escalates_never_issues(self):
-        # (c) Fragments only, of a FRESH txn (not in the seed): no
-        # complete txn to check reuse against or record — escalate,
-        # never auto-issue.
-        ocr = _ocr(10000, raw_text="0100999888 7777666555")
+        # (c) Fragments only, of a FRESH txn (not in the seed) — on
+        # SEPARATE lines (a same-line split is reconstructed into
+        # the whole txn by v1.2.13 line-joining): no complete txn
+        # to check reuse against or record — escalate, never
+        # auto-issue.
+        ocr = _ocr(10000, raw_text="0100999888\n7777666555")
         with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
             self._photo(SLIP)
         self.assertFalse(any("<pre>" in t and "ss://" in t
@@ -1761,7 +1763,7 @@ class TestVersionCommandV1212(FlowTestCase):
         self._run_version(FakeUser(uid=OWNER_ID, first_name="Owner"))
         self.assertEqual(len(self.bot.sent), 1)
         reply = self.bot.sent[0][1]
-        self.assertIn("v1.2.12", reply)
+        self.assertIn("v1.2.13", reply)
         self.assertIn("seed txns: 148", reply)
         self.assertIn("runtime txns: 124", reply)
         self.assertIn("state ထဲ ထုတ်ပြီးသား ကီး: 0", reply)
@@ -1907,7 +1909,9 @@ class TestVerdictAlwaysV1212(FlowTestCase):
         self.assertEqual(len(self.st["pending_slips"]), 1)
 
     def test_no_txn_gets_checking_then_pending(self):
-        ocr = _ocr(10000, raw_text="0100999888 7777666555")
+        # Fragments on separate lines (a same-line split is now
+        # reconstructed into the whole txn by v1.2.13 line-joining).
+        ocr = _ocr(10000, raw_text="0100999888\n7777666555")
         self._photo_with_ocr(ocr)
         self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
                             for t in self._customer_texts()))
@@ -1924,3 +1928,98 @@ class TestVerdictAlwaysV1212(FlowTestCase):
                             for _c, t, _k in self.bot.sent))
         self.assertEqual(len(self.st["issued_keys"]), 1)
         self.assertFalse(self._customer().get("checking_slip"))
+
+class TestV1213(FlowTestCase):
+    """v1.2.13 — live 2026-12-04 01:18: the clear Kyaw Myo Lynn
+    slip escalated on v1.2.12 as 'NO TXN EXTRACTED — qr=none'
+    (the bot read amount/date/recipient but no txn), the /pending
+    nag pushed /ok on that unverified slip, and the buyer only
+    ever saw the 'checking' ack and then silence."""
+
+    def test_fragment_slip_rejected_as_reused_with_full_txn(self):
+        # The live slip, re-sent: the bot must now extract the
+        # complete txn (all OCR variants) and REJECT it as reused
+        # with the txn named — never escalate it as "no txn".
+        self._photo(FRAGMENT_SLIP)
+        self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertTrue(any("REUSED TXN 01004354071028280707" in t
+                            for t in self._owner_texts()))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertFalse(any("<pre>" in t and "ss://" in t
+                             for t in self._customer_texts()))
+
+    def test_gate6_ack_says_owner_checking_and_diag(self):
+        # A slip the bot genuinely cannot read: the buyer is told
+        # the OWNER is verifying it (no key promised), and the
+        # owner escalation shows the OCR line as the bot read it.
+        ocr = _ocr(10000, confident=True,
+                   raw_text="KBZPay E-Receipt -10,000.00 Ks",
+                   diag_line="sk : 0100435407 1028280707")
+        with mock.patch.object(handlers, "ocr_slip",
+                               return_value=ocr):
+            self._photo(SLIP)
+        self.assertTrue(any("ပိုင်ရှင် ကိုယ်တိုင် စစ်ပေးနေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertFalse(any("ရတာနဲ့ ကီးလေး ပို့ပေးပါ့မယ်" in t
+                             for t in self._customer_texts()))
+        caps = [c or "" for c in self._owner_photo_captions()]
+        self.assertTrue(any("NO TXN EXTRACTED" in c for c in caps))
+        self.assertTrue(any("diag: sk : 0100435407 1028280707" in c
+                            for c in caps))
+        # The escalation caption never pushes /ok alone.
+        self.assertFalse(any("— /ok နှိပ်ပေးရင် ကီးလေး ထုတ်ပေးပါ့မယ်" in c
+                             for c in caps))
+
+    def _seed_pending(self, pid, ocr):
+        self.st["pending_slips"].append({
+            "id": pid, "user_id": 999001, "name": "Tester",
+            "reason": "NO TXN EXTRACTED — verify with vision",
+            "ocr": ocr, "queued_ms": _now_ms() - 11 * 60 * 1000})
+
+    def test_no_txn_nag_is_neutral_with_caution(self):
+        # The nag for an unverified slip names /no as well as /ok,
+        # says plainly the slip could not be verified, and never
+        # says "approve with /ok".
+        self._seed_pending(1, {"amount_ks": 10000})
+        asyncio.run(handlers.pending_job(self.ctx))
+        owner = self._owner_texts()
+        nag = [t for t in owner if "၁၀ မိနစ်ကျော်" in t]
+        self.assertEqual(len(nag), 1)
+        self.assertIn("/ok 1 SG 3", nag[0])
+        self.assertIn("/no 1", nag[0])
+        self.assertIn("စစ်မရခဲ့ဘူးဗျ", nag[0])
+        self.assertNotIn("လို့ အတည်ပြုပေးပါဗျ", nag[0])
+
+    def test_clean_pending_nag_is_neutral(self):
+        # A slip the fraud check calls clean still gets its
+        # reminder — but neutrally, /ok and /no both named.
+        self._seed_pending(1, {
+            "amount_ks": 10000, "date": "03/12/2026",
+            "recipient": "U Aung Hein Soe", "confident": True,
+            "qr_text": None, "qr_check": "none", "qr_date": None,
+            "qr_date_mismatch": False, "qr_expired": False,
+            "txns": ["01009999999999999999"],
+            "txn": "01009999999999999999",
+            "txn_complete": "01009999999999999999"})
+        asyncio.run(handlers.pending_job(self.ctx))
+        nag = [t for t in self._owner_texts() if "၁၀ မိနစ်ကျော်" in t]
+        self.assertEqual(len(nag), 1)
+        self.assertIn("/ok 1 SG 3", nag[0])
+        self.assertIn("/no 1", nag[0])
+        self.assertNotIn("လို့ အတည်ပြုပေးပါဗျ", nag[0])
+
+    def test_no_command_tells_buyer(self):
+        # /no resolves the pending AND the buyer gets the verdict
+        # — never silence after the "checking" ack.
+        self._seed_pending(1, {"amount_ks": 10000})
+        owner = FakeUser(uid=OWNER_ID, first_name="Owner")
+        msg = FakeMessage(text="/no 1")
+        upd = FakeUpdate(owner, msg)
+        upd.message = msg  # cmd_no reads update.message.text
+        asyncio.run(handlers.cmd_no(upd, self.ctx))
+        self.assertEqual(len(self.st["pending_slips"]), 0)
+        self.assertTrue(any("အဆင်မပြေဖြစ်နေလို့ပါ" in t
+                            for t in self._customer_texts()))
+        self.assertTrue(any("မထုတ်ဘူးလို့ ပြောလိုက်ပြီဗျ" in t
+                            for t in self._owner_texts()))
