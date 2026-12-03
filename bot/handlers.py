@@ -1635,6 +1635,12 @@ async def on_photo(update, context):
     # stall. Only a genuinely unclear slip is escalated to the owner.
     qr, oc = slip_txns(ocr)
     all_txns = qr | oc
+    # v1.2.9: carry the txn on the OCR dict so held slips and
+    # escalated pendings keep it — a later /ok then records it when
+    # the key is issued (before this, /ok issues never recorded a
+    # txn, because _escalate strips raw_text/qr_text).
+    if all_txns:
+        ocr["txn"] = sorted(all_txns)[0]
     # (1) Bare QR: a decodable QR but no printed amount / recipient /
     # date. The QR payload carries NO amount, so it cannot verify a
     # payment on its own — keep the tid for later matching and ask
@@ -1748,7 +1754,12 @@ async def on_photo(update, context):
     # (6) Genuinely unclear (blurry / unreadable, no fraud signal) —
     # the ONLY case escalated to the owner, and the customer still
     # gets a clear "checking + what happens next", never silence.
-    if not ocr.get("confident"):
+    # v1.2.9: a slip with NO txn number at all is unclear too, even
+    # when amount + recipient look right — without a txn there is
+    # nothing to check for reuse and nothing to record, so a re-sent
+    # slip issues a second key (live 2026-12-03 22:39 + 22:45: one
+    # payment, two keys). Never auto-issue it.
+    if not ocr.get("confident") or not all_txns:
         # A printed amount that matches NO plan (with a recipient) is
         # worth an immediate owner alert of its own — the customer
         # paid *something*, just not a plan price.
@@ -1765,7 +1776,9 @@ async def on_photo(update, context):
                     "စစ်ပေးနေပါတယ်ဗျ၊ ခဏလေးစောင့်ပေးနော် — ရတာနဲ့ "
                     "ကီးလေး ပို့ပေးပါ့မယ်ဗျ။")
         pid = await _escalate(update, context, st, user, customer,
-                              "OCR not confident — verify with vision",
+                              ("NO TXN EXTRACTED — verify with vision"
+                               if ocr.get("confident") else
+                               "OCR not confident — verify with vision"),
                               slip_ocr=ocr, photo_path=path)
         await _alert_owner(context, st, user.id,
                            customer, "pending",

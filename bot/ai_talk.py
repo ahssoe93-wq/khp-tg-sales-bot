@@ -1,4 +1,4 @@
-"""AI talk layer (v1.2.8) — free Gemini, talk ONLY.
+"""AI talk layer (v1.2.9) — free Gemini, talk ONLY.
 
 The bot is a keyword machine; the user wants it to talk like a human
 (user 2026-12-03 18:37: "bot က လူလို သဘာဝကျအောင် ပြောနိုင်တဲ့ ai").
@@ -31,6 +31,16 @@ GB ဝယ်စရာ မလိုဘူး") made buyers think the 400GB IS mob
 data. The GB is the key's monthly usage limit — never call it
 "data", never say GB can be bought separately. Same rule in
 AI_SYSTEM and in the gb_question rule reply (sales_core.py).
+
+v1.2.9 (duplicate-slip fraud hole — live 2026-12-03 22:39 +
+22:45): one KBZPay slip got TWO keys because (a) the bot's
+used-txn registry was a Dec 2 snapshot missing every Dec 3 manual
+sale, and (b) the slip's txn was never extracted from the re-sent
+photo, so every reuse check was vacuous. The registry is now
+seeded with all 148 manual txns (data/used_txns_seed.json,
+read-only), and a slip with NO txn number is never auto-issued —
+it goes to the owner for vision check. See sales_core.used_txns
+and handlers.on_photo check (6).
 
 Safety rules (hard):
 - The key comes only from the GEMINI_API_KEY environment variable

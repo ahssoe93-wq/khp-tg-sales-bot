@@ -22,6 +22,15 @@ from .config import AMOUNT_TO_MONTHS, GB, PLANS
 MM = datetime.timezone(datetime.timedelta(hours=6, minutes=30))
 HERE = os.path.dirname(os.path.abspath(__file__))
 USED_TXNS_PATH = os.path.join(HERE, "..", "data", "used_txns.json")
+# v1.2.9: the manual sales' txns, seeded from the manual loop's
+# registry (~/workspace/tools/telegram/used_txns.json, 148 txns as of
+# 2026-12-03). READ-ONLY, shipped with the repo: the bot never writes
+# here — runtime txns go to used_txns.json only, so a `git pull`
+# can never wipe live entries. The seed exists because the old
+# used_txns.json was a Dec 2 snapshot (124 txns) missing every Dec 3
+# manual sale — a reused Dec 3 slip sailed straight through.
+USED_TXNS_SEED_PATH = os.path.join(HERE, "..", "data",
+                                   "used_txns_seed.json")
 
 # A stored plan is "live" only when its months were set within this
 # window (v1.2.1). Taps/text/caption stamp months_ms when months come
@@ -389,19 +398,21 @@ def _qr_payload(qr_text):
 
 def used_txns(state):
     """Txn numbers that already paid for a key: issued_keys plus the
-    durable used-txn record (data/used_txns.json — 124 old txns built
-    from every saved slip photo + daily logs, user order 2026-12-03).
-    The record grows with every new paid txn (appended at issue time)."""
+    durable used-txn record (data/used_txns.json) plus the seeded
+    manual-sales record (data/used_txns_seed.json — 148 txns from
+    the manual loop, v1.2.9). The record grows with every new paid
+    txn (appended at issue time)."""
     out = set()
     for k in state.get("issued_keys", []):
         if k.get("txn"):
             out.add(str(k["txn"]))
-    try:
-        if os.path.exists(USED_TXNS_PATH):
-            with open(USED_TXNS_PATH, encoding="utf-8") as fh:
-                out |= {str(t) for t in json.load(fh)}
-    except Exception:
-        pass
+    for path in (USED_TXNS_PATH, USED_TXNS_SEED_PATH):
+        try:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    out |= {str(t) for t in json.load(fh)}
+        except Exception:
+            pass
     return out
 
 

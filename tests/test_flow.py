@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bot import handlers, state as state_mod  # noqa: E402
+from bot import handlers, sales_core, state as state_mod  # noqa: E402
 from bot.config import OWNER_ID, TRIAL_LINKS  # noqa: E402
 from bot.sales_core import now_mm, ocr_slip  # noqa: E402
 
@@ -119,12 +119,20 @@ class FlowTestCase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self._old_state_path = state_mod.STATE_PATH
         state_mod.STATE_PATH = os.path.join(self.tmp, "state.json")
+        # v1.2.9: point the durable used-txn record at a temp COPY
+        # of the real file — issuing keys in tests must never write
+        # fake txns into the shipped repo file.
+        self._old_used_txns_path = sales_core.USED_TXNS_PATH
+        self._used_txns_tmp = os.path.join(self.tmp, "used_txns.json")
+        shutil.copyfile(sales_core.USED_TXNS_PATH, self._used_txns_tmp)
+        sales_core.USED_TXNS_PATH = self._used_txns_tmp
         self.st = state_mod.load()
         self.bot = FakeBot()
         self.user = FakeUser()
         self.ctx = FakeContext(self.bot, self.st)
 
     def tearDown(self):
+        sales_core.USED_TXNS_PATH = self._old_used_txns_path
         state_mod.STATE_PATH = self._old_state_path
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -235,7 +243,8 @@ class TestIssueOnePass(FlowTestCase):
         self._callback("buy:m:3")
         self._callback("buy:s:SG")
         fresh_ocr = {"amount_ks": 10000, "date": "03/12/2026",
-                     "recipient": "U Aung Hein Soe", "raw_text": "",
+                     "recipient": "U Aung Hein Soe",
+                     "raw_text": "01009998887776665555",
                      "confident": True, "qr_text": None,
                      "qr_check": "none", "qr_date": None,
                      "qr_date_mismatch": False, "qr_expired": False}
@@ -264,7 +273,8 @@ class TestIssueOnePass(FlowTestCase):
         # Slip first (no plan yet): verified slip is HELD, server
         # asked. Naming the server issues at once.
         fresh_ocr = {"amount_ks": 7000, "date": "03/12/2026",
-                     "recipient": "U Aung Hein Soe", "raw_text": "",
+                     "recipient": "U Aung Hein Soe",
+                     "raw_text": "01008887776665554444",
                      "confident": True, "qr_text": None,
                      "qr_check": "none", "qr_date": None,
                      "qr_date_mismatch": False, "qr_expired": False}
@@ -414,8 +424,12 @@ class TestLoopFix111(FlowTestCase):
     declared "2 လ (SG) ယူမယ်နော်" when he had only sent "SG"."""
 
     def _fresh_ocr(self, amount=10000):
+        # v1.2.9: a real slip always carries a txn number — a
+        # confident slip with no txn is now held for owner review,
+        # never auto-issued, so the mock needs one.
         return {"amount_ks": amount, "date": "03/12/2026",
-                "recipient": "U Aung Hein Soe", "raw_text": "",
+                "recipient": "U Aung Hein Soe",
+                "raw_text": "01007776665554443333",
                 "confident": True, "qr_text": None,
                 "qr_check": "none", "qr_date": None,
                 "qr_date_mismatch": False, "qr_expired": False}
@@ -671,7 +685,9 @@ class TestSBHReplayV12(FlowTestCase):
         self.assertTrue(any("2 လ (SG)" in t
                             for t in self._customer_texts()))
         with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(7000)):
+                               return_value=_ocr(
+                                   7000,
+                                   raw_text="01002221110009998888")):
             self._photo(SLIP)
         self.assertEqual(len(self.st["issued_keys"]), 1)
         self.assertTrue(
@@ -818,7 +834,9 @@ class TestFirstTimeHowToV12(FlowTestCase):
         self._callback("buy:m:1")
         self._callback("buy:s:SG")
         with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(4000)):
+                               return_value=_ocr(
+                                   4000,
+                                   raw_text="01006665554443332222")):
             self._photo(SLIP)
         self.assertTrue(any("COPY CODE" in t
                             for t in self._customer_texts()))
@@ -832,7 +850,9 @@ class TestFirstTimeHowToV12(FlowTestCase):
         self._callback("buy:m:1")
         self._callback("buy:s:SG")
         with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(4000)):
+                               return_value=_ocr(
+                                   4000,
+                                   raw_text="01005554443332221111")):
             self._photo(SLIP)
         self.assertFalse(any("COPY CODE" in t
                              for t in self._customer_texts()))
@@ -878,7 +898,9 @@ class TestKeyNameV12(FlowTestCase):
                             for t in self._customer_texts()))
         self.assertEqual(self._customer().get("key_name"), "NawWai")
         with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(4000)):
+                               return_value=_ocr(
+                                   4000,
+                                   raw_text="01004443332221110000")):
             self._photo(SLIP)
         self.assertTrue(
             self.st["issued_keys"][0]["tag"].startswith("NawWai__"))
@@ -893,7 +915,9 @@ class TestIssueFailureV12(FlowTestCase):
         self._callback("buy:m:1")
         self._callback("buy:s:SG")
         with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(4000)), \
+                               return_value=_ocr(
+                                   4000,
+                                   raw_text="01003332221110009999")), \
             mock.patch.object(handlers.panels, "issue_key",
                               return_value=(False, None, "panel down")):
             self._photo(SLIP)
@@ -1330,3 +1354,103 @@ class TestStalePlanV121(FlowTestCase):
         q = self._callback("buy:s:SG")
         self.assertIn("ဘယ်နှစ်လယူမလဲ", q.edited[0][0])
         self.assertNotIn("2 လ (SG) ယူမယ်နော်", q.edited[0][0])
+
+
+# ================================================================ v1.2.9
+class TestDuplicateSlipV129(FlowTestCase):
+    """v1.2.9 — duplicate-slip fraud hole, live-proven 2026-12-03
+    22:39 + 22:45: one KBZPay slip (txn 01004354071028280707,
+    already used for Kyaw Myo Lynn's SG 3mo key via the manual loop)
+    got TWO keys from the bot. Two causes: (a) the bot's registry
+    was a Dec 2 snapshot missing every Dec 3 manual sale; (b) the
+    slip's txn was never extracted from the re-sent photo, so every
+    reuse check was vacuous and nothing was recorded."""
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_seeded_manual_txn_rejected(self, _mock_issue):
+        # (a) A Dec 3 manual txn from the seed file is rejected on
+        # first sight — no key, exact reason, /pending + alert.
+        self._callback("buy:m:3")
+        self._callback("buy:s:SG")
+        with mock.patch.object(handlers, "ocr_slip", return_value=_ocr(
+                10000, raw_text="01004354071028280707")):
+            self._photo(SLIP)
+        self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertFalse(any("<pre>" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("🔴 ထူးခြားချက်" in t
+                            and "REUSED TXN" in t
+                            for t in self._owner_texts()))
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_same_txn_twice_second_rejected(self, _mock_issue):
+        # (b) A fresh txn issues once, is recorded, and the SAME slip
+        # sent again is rejected — no second key.
+        fresh = "01009998887776665555"
+        self._callback("buy:m:3")
+        self._callback("buy:s:SG")
+        ocr = _ocr(10000, raw_text=fresh)
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertEqual(len(self.st["issued_keys"]), 1)
+        # The txn is recorded where the reuse check looks.
+        from bot.sales_core import used_txns
+        self.assertIn(fresh, used_txns(self.st))
+        with open(self._used_txns_tmp, encoding="utf-8") as fh:
+            self.assertIn(fresh, json.load(fh))
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertEqual(len(self.st["issued_keys"]), 1)
+        self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertEqual(
+            len([t for _c, t, _k in self.bot.sent if "<pre>" in t]), 1)
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("🔴 ထူးခြားချက်" in t
+                            and "REUSED TXN" in t
+                            for t in self._owner_texts()))
+
+    def test_no_txn_slip_never_issues(self):
+        # (b) A confident slip with NO txn number anywhere is held
+        # for owner vision check — never auto-issued, never held as
+        # verified.
+        ocr = _ocr(10000, raw_text="KBZPay E-Receipt\n-10,000.00 Ks\n"
+                                    "U Aung Hein Soe")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertFalse(any("<pre>" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertNotIn("verified_slip", self._customer())
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertTrue(any("🔴 ထူးခြားချက်" in t
+                            for t in self._owner_texts()))
+        self.assertTrue(any("NO TXN" in (cap or "")
+                            for cap in self._owner_photo_captions()))
+
+    def test_qr_mismatch_rejected(self):
+        # QR txn differs from the printed txn — forgery signal:
+        # exact rejection, no key, /pending + owner alert.
+        ocr = _ocr(10000, confident=False,
+                   qr_text="01001111111111111111",
+                   raw_text="01002222222222222222",
+                   qr_check="mismatch")
+        with mock.patch.object(handlers, "ocr_slip",
+                               return_value=ocr):
+            self._photo(SLIP)
+        self.assertTrue(any("QR နံပါတ် မကိုက်ဘူးဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertFalse(any("<pre>" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("🔴 ထူးခြားချက်" in t
+                            and "QR TXN MISMATCH" in t
+                            for t in self._owner_texts()))

@@ -82,6 +82,12 @@ class TestReuse(unittest.TestCase):
         st = {"issued_keys": [{"txn": "01001111111111111111"}]}
         self.assertIn("01001111111111111111", core.used_txns(st))
 
+    def test_seed_file_counts(self):
+        # v1.2.9: the seeded manual-sales record catches a Dec 3
+        # manual txn (Kyaw Myo Lynn) with no issued_keys at all.
+        st = {"issued_keys": []}
+        self.assertIn("01004354071028280707", core.used_txns(st))
+
 
 class TestClassifyDecide(unittest.TestCase):
     def test_buy_flow(self):

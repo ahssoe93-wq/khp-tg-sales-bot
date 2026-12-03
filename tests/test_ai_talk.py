@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI talk layer tests (v1.2.8) — free Gemini, talk only.
+"""AI talk layer tests (v1.2.9) — free Gemini, talk only.
 
 Unit tests use a mocked Gemini transport: no key, no network, no
 real credential anywhere. The live call was verified from this VM

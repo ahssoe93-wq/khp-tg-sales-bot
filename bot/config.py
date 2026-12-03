@@ -23,6 +23,11 @@ USED_TXNS_PATH = os.environ.get(
     "USED_TXNS_PATH",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                  "data", "used_txns.json"))
+# v1.2.9: read-only seed of the manual sales' txns (see sales_core).
+USED_TXNS_SEED_PATH = os.environ.get(
+    "USED_TXNS_SEED_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                 "data", "used_txns_seed.json"))
 LOG_PATH = os.environ.get(
     "LOG_PATH",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
