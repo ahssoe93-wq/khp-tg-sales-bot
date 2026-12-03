@@ -1518,3 +1518,155 @@ class TestPaymentAckV1210(FlowTestCase):
         self.assertIn("09763423467", self.bot.sent[0][1])
         self.assertIn("09668560403", self.bot.sent[0][1])
         self.assertTrue(cust.get("checking_slip"))
+
+
+FRAGMENT_SLIP = os.path.join(HERE, "test_slip_screenshot_fragment.jpg")
+
+
+class TestFragmentedTxnV1211(FlowTestCase):
+    """v1.2.11 (live 2026-12-03 23:31): the v1.2.9 fraud fix FAILED
+    live — the user re-sent the Kyaw Myo Lynn KBZPay slip
+    (txn 01004354071028280707) and the bot issued a THIRD key for
+    that one payment. The slip was a screenshot: the QR did not
+    decode and OCR split the 20-digit txn into '0100435407' +
+    '1028280707', which the old exact-match reuse check never
+    matched. Fragment-aware matching must reject it, name the txn,
+    and alert the owner — never issue a key after the checking
+    reply."""
+
+    KNOWN_TXN = "01004354071028280707"
+
+    def test_live_screenshot_replay_rejected(self):
+        # (a) The EXACT live case: the degraded copy of the real
+        # slip, run through the bot's REAL OCR (no mock) — QR fails,
+        # the txn fragments exactly as it did live.
+        self._photo(FRAGMENT_SLIP)
+        # No key, ever.
+        self.assertFalse(any("<pre>" in t and "ss://" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        # The customer gets the exact rejection.
+        self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        # /pending entry + owner alert naming the txn.
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("REUSED TXN" in t and self.KNOWN_TXN in t
+                            for t in self._owner_texts()))
+        self.assertTrue(any(self.KNOWN_TXN in (cap or "")
+                            for cap in self._owner_photo_captions()))
+
+    def test_one_digit_ocr_error_escalates_never_issues(self):
+        # (b) One digit off the known txn: a possible OCR misread —
+        # escalate for a human look, never auto-issue, never reject.
+        ocr = _ocr(10000, raw_text="01004354071028280708")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertFalse(any("<pre>" in t and "ss://" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("NEAR-MATCH TXN" in (cap or "")
+                            and self.KNOWN_TXN in (cap or "")
+                            for cap in self._owner_photo_captions()))
+        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+
+    def test_fragments_only_fresh_txn_escalates_never_issues(self):
+        # (c) Fragments only, of a FRESH txn (not in the seed): no
+        # complete txn to check reuse against or record — escalate,
+        # never auto-issue.
+        ocr = _ocr(10000, raw_text="0100999888 7777666555")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertFalse(any("<pre>" in t and "ss://" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("NO COMPLETE TXN" in (cap or "")
+                            for cap in self._owner_photo_captions()))
+
+    def test_zero_txn_screenshot_escalates_never_issues(self):
+        # (c) Zero txn numbers at all — OCR caught only the phone
+        # number (11 digits, not a txn) — escalate, never issue.
+        ocr = _ocr(10000, raw_text="09763423467\n10,000.00 Ks\n"
+                                    "U Aung Hein Soe\n03/12/2026")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertFalse(any("<pre>" in t and "ss://" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("NO TXN" in (cap or "")
+                            for cap in self._owner_photo_captions()))
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_fresh_slip_issues_once_and_records_txn(self, _mock_issue):
+        # (d) A fresh valid slip issues once — and the txn recorded
+        # on the issued key is the COMPLETE one, never an OCR
+        # fragment.
+        self._callback("buy:m:3")
+        self._callback("buy:s:SG")
+        fresh_ocr = {"amount_ks": 10000, "date": "03/12/2026",
+                     "recipient": "U Aung Hein Soe",
+                     "raw_text": "01009998887776665555",
+                     "confident": True, "qr_text": None,
+                     "qr_check": "none", "qr_date": None,
+                     "qr_date_mismatch": False, "qr_expired": False}
+        with mock.patch.object(handlers, "ocr_slip",
+                               return_value=fresh_ocr):
+            self._photo(SLIP)
+        self.assertEqual(len(self.st["issued_keys"]), 1)
+        self.assertEqual(self.st["issued_keys"][0].get("txn"),
+                         "01009998887776665555")
+        self.assertEqual(len(self.st["pending_slips"]), 0)
+
+
+class TestPayShorthandV1211(FlowTestCase):
+    """v1.2.11 (live 2026-12-03 23:31): "ဖေး" (pay shorthand) and a
+    bare "နံပါတ်" bypassed the payment rule and got a vague AI
+    deflection / the fallback instead of the numbers. A payment
+    question is a rule — it must NEVER fall to AI."""
+
+    def test_fay_and_pay_get_numbers_no_ai(self):
+        for text in ("ဖေး", "pay", "နံပါတ်ပေးပါ"):
+            with self.subTest(text=text):
+                self.bot.sent.clear()
+                with mock.patch("bot.handlers.ai_reply") as m:
+                    self._text(text)
+                m.assert_not_called()
+                self.assertTrue(any("09763423467" in t
+                                    and "09668560403" in t
+                                    for t in self._customer_texts()))
+                self.assertFalse(any("နားမလည်လို့ပါခင်ဗျာ" in t
+                                     for t in self._customer_texts()))
+
+
+class TestTrialBotChatV1211(FlowTestCase):
+    """v1.2.11 (live 2026-12-03 23:32): "အစမ်းကီးပေးပါ" got
+    "အပေါ်က auto-reply စာထဲမှာ ပါပါတယ်" — WRONG, this chat
+    (@KHP_Sales_Bot) has NO auto-reply. The bot serves its OWN
+    trial keys directly. And "auto reply စာမတွေ့ဘူး" got the generic
+    fallback — a "can't find X" is a request for X itself."""
+
+    def test_trial_ask_serves_own_trial_keys(self):
+        with mock.patch("bot.handlers.ai_reply") as m:
+            self._text("အစမ်းကီးပေးပါ")
+        m.assert_not_called()
+        # An actual trial key/link is served (one-tap code blocks).
+        self.assertTrue(any("ss://" in t
+                            for t in self._customer_texts()))
+        # Never a pointer to an auto-reply that does not exist here.
+        self.assertFalse(any("auto-reply" in t or "auto reply" in t
+                             for t in self._customer_texts()))
+
+    def test_cant_find_auto_reply_serves_trial_keys(self):
+        with mock.patch("bot.handlers.ai_reply") as m:
+            self._text("auto reply စာမတွေ့ဘူး")
+        m.assert_not_called()
+        self.assertTrue(any("ss://" in t
+                            for t in self._customer_texts()))
+        self.assertFalse(any("နားမလည်လို့ပါခင်ဗျာ" in t
+                             for t in self._customer_texts()))
+        self.assertFalse(any("auto-reply" in t or "auto reply" in t
+                             for t in self._customer_texts()))

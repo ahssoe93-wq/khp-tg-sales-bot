@@ -572,6 +572,103 @@ def _qr_txn_numbers(qr_text):
     return out
 
 
+def qr_tid(qr_text):
+    """The txn id from a KBZPay KPRSC QR payload ('tid'), or None.
+    The authoritative txn when a QR decoded — never an OCR run."""
+    payload = _qr_payload(qr_text)
+    if payload and payload.get("tid"):
+        return str(payload["tid"])
+    return None
+
+
+def slip_txn_sets(ocr):
+    """(complete, fragments) txn numbers from one OCR'd slip.
+
+    Complete = usable as the payment's txn: the QR tid (exact
+    decode), a 20-digit OCR run (KBZPay), or a 10-digit OCR run
+    on a Wave slip (recipient Than Zaw Oo). Fragments = 10-digit
+    OCR runs on a KBZPay slip — OCR splitting the 20-digit txn
+    in two (live 2026-12-03 23:31: a screenshot re-send read
+    '01004354071028280707' as '0100435407' + '1028280707'; both
+    passed the old exact-match reuse check and a third key was
+    issued for one payment). Fragments are NEVER a payment txn —
+    they are only evidence for the reuse check."""
+    qr = _qr_txn_numbers(ocr.get("qr_text"))
+    oc = _txn_numbers(ocr.get("raw_text"))
+    complete = set(qr)
+    fragments = set()
+    for d in oc:
+        if len(d) == 20:
+            complete.add(d)
+        elif len(d) == 10:
+            if ocr.get("recipient") == "Than Zaw Oo":
+                complete.add(d)
+            else:
+                fragments.add(d)
+    return complete, fragments
+
+
+def find_reused(candidates, used):
+    """Known txns matching any candidate: an exact match, or a
+    candidate that is a contiguous part of a known txn (an OCR
+    fragment of a re-sent slip), or a known txn inside a
+    candidate. A 10-digit fragment matches its 20-digit parent
+    with overwhelming certainty (148 known txns: a random
+    10-digit collision is ~1e-7), so a fragment match is a
+    DEFINITIVE reuse, not a suspicion."""
+    used = {str(u) for u in used}
+    out = set()
+    for c in candidates or []:
+        c = str(c)
+        if c in used:
+            out.add(c)
+            continue
+        if len(c) >= 10:
+            for u in used:
+                if c in u or u in c:
+                    out.add(u)
+    return out
+
+
+def best_reused(candidates, used):
+    """The single known txn that best explains the candidates: the
+    one matching the most of them. A shared KBZPay prefix fragment
+    ('0100435407') can match several known txns — the suffix
+    fragment is what identifies the payment — so the txn matching
+    the MOST candidates wins (ties: lowest txn first). None when
+    nothing matches."""
+    matched = find_reused(candidates, used)
+    if not matched:
+        return None
+
+    def score(u):
+        return sum(1 for c in candidates
+                   if str(c) == u or (len(str(c)) >= 10 and str(c) in u)
+                   or u in str(c))
+    return sorted(matched, key=lambda u: (-score(u), u))[0]
+
+
+def _hamming(a, b):
+    return sum(1 for x, y in zip(a, b) if x != y)
+
+
+def find_near(candidates, used, max_dist=2):
+    """Known txns within `max_dist` digit changes of a candidate
+    (same length only): a one-digit OCR misread of a re-sent slip.
+    NOT a reuse — KBZPay txn ids share long prefixes and
+    sequence, so a near neighbour can be a genuinely different
+    payment. A near match must ESCALATE for a human look, never
+    auto-issue and never auto-reject."""
+    used = {str(u) for u in used}
+    out = set()
+    for c in candidates or []:
+        c = str(c)
+        for u in used:
+            if len(u) == len(c) and _hamming(c, u) <= max_dist:
+                out.add(u)
+    return out
+
+
 def decode_qr(path):
     """Decode any QR code in a slip photo with OpenCV.
     Returns the decoded text, or None when no QR is found/decodable.
@@ -884,8 +981,14 @@ def classify(text, has_photo=False):
     if "key_not_received" not in out and has(t, "မရ"):
         out.add("not_working")
     if has(t, "စမ်းသုံး", "trial", "အခမဲ့", "free", "စမ်းကြည့်",
-           "အစမ်းသုံး", "အစမ်း"):
+           "အစမ်းသုံး", "အစမ်း", "auto reply", "auto-reply"):
         out.add("trial")
+    # "Can't find it" (v1.2.11, live 2026-12-03 23:32: "auto reply
+    # စာမတွေ့ဘူး" got the generic fallback — a "can't find X" is
+    # a request for X itself, never a "don't understand").
+    if has(t, "မတွေ့ဘူး", "မတွေ့ပါ", "ရှာမတွေ့", "မတွေ့သေး",
+           "မတွေ့လို့"):
+        out.add("cant_find")
     # Purpose questions (SBH II): what the key is FOR decides the
     # server — TikTok Japan -> JP, Thai location / games -> TH. Only
     # when the message ASKS (buy / "ရလား" / "လို့ရ") — a plain
@@ -989,10 +1092,15 @@ def classify(text, has_photo=False):
     # numbers, the word for money itself. "လွှဲပြီးပြီ" (paid_claim)
     # is NOT here: it says the money was ALREADY sent, so decide()'s
     # paid_claim branch (which runs first) answers it, never this one.
+    # (v1.2.11, live 2026-12-03 23:31: "ဖေး" (pay shorthand) and a
+    # bare "နံပါတ်" (number) bypassed the rule and got a vague AI
+    # deflection / the fallback instead of the numbers. "ဖေး",
+    # "pay", "နံပါတ်" and bare "လွှဲ" close those phrasings — the
+    # only numbers this bot ever gives ARE the payment numbers.)
     if has(t, "ငွေပို့", "ငွေလွှဲ", "ဘယ်လိုပေး", "ပိုက်ဆံ", "kpay",
            "wave", "payment", "ဘာနဲ့ပေး", "ဘာနဲ့လွှဲ", "ဘယ်လိုလွှဲ",
            "ငွေပေးနည်း", "လွှဲနည်း", "ဘယ်အကောင့်", "အကောင့်နံပါတ်",
-           "how to pay"):
+           "how to pay", "ဖေး", "pay", "နံပါတ်", "လွှဲ"):
         out.add("payment_methods")
     if has(t, "kpay", "wave", "ငွေလွှဲ", "ဘယ်လိုပေး", "how to pay",
            "payment", "slip"):
@@ -1180,8 +1288,13 @@ def server_down_message(form, down_server, up_servers):
     head = f"{f} ရေ၊" if f else ""
     if up_servers:
         trials = "၊ ".join(up_servers)
-        trial_line = (f"အခု ခဏတော့ အပေါ်က auto-reply ထဲက {trials} "
-                      f"အစမ်းကီးလေးတွေ သုံးကြည့်ပါဗျ 🙏")
+        # (v1.2.11: the bot chat has NO auto-reply — the old line
+        # pointed customers at one that does not exist here. The
+        # trial keys themselves follow in the next message; see
+        # handlers on_photo server-down guard.)
+        trial_line = (f"အခု ခဏတော့ {trials} အစမ်းကီးလေးတွေ "
+                      f"သုံးကြည့်ပါဗျ 🙏 — ကီးလေးတွေ နောက်မက်ဆေ့ချ်မှာ "
+                      f"ပို့ပေးပါ့မယ်။")
     else:
         trial_line = "အခု ခဏတော့ စောင့်ပေးပါဗျ 🙏"
     blocks = [b for b in (head,) if b]
@@ -1226,7 +1339,9 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     Returns (action, replies, plan_hint) where action is one of:
       issue / ask_server / ask_months / ask_slip / reply_only / follow_up /
       swap_ask / swap_issue / ai_reply / ai_reply_then_ask /
-      reply_then_ask / none.
+      reply_then_ask / trial_keys / none.
+    trial_keys (v1.2.11): the bot's OWN trial keys — handlers send
+    TRIAL_LINKS as code blocks. Never a pointer to an auto-reply.
     ai_reply (v1.2.5): the pure-unknown fallback — handlers try the
     Gemini talk layer first and send replies[0] (the dictated
     fallback) when the AI is unavailable. plan_hint = (months, server)
@@ -1631,13 +1746,29 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # အင်တာနက် Free သုံးရတာလား" carries "Free", so trial
         # fires — but the question is what GB means, and the trial
         # reply never answers it. A GB question wins over trial.
+        # (v1.2.11, live 2026-12-03 23:30: "အစမ်းကီးပေးပါ" got
+        # "အစမ်းကီးလေးတွေ အပေါ်က auto-reply စာထဲမှာ ပါပါတယ်" —
+        # WRONG in this chat: @KHP_Sales_Bot has NO auto-reply, so
+        # the user rightly answered "auto reply စာမတွေ့ဘူး". The
+        # bot serves its OWN trial keys directly (TRIAL_LINKS) —
+        # the handler sends them as code blocks on the "trial_keys"
+        # action. Never a pointer to another chat's auto-reply.)
+        return ("trial_keys",
+                [f"{head}၊ အစမ်းကီးလေးတွေ ဒီမှာပါဗျ 😊 SG/JP/TH ၃ ခု "
+                 f"စမ်းကြည့်လို့ရပါတယ်နော်"], None)
+    if "cant_find" in intents:
+        # (v1.2.11, live 2026-12-03 23:32: "auto reply စာမတွေ့ဘူး"
+        # got the generic fallback — a "can't find X" is a request
+        # for X itself, never a "don't understand". Trial context
+        # serves the trial keys; anything else gets asked what is
+        # missing, with both options named.)
+        if "trial" in intents:
+            return ("trial_keys",
+                    [f"{head}၊ အစမ်းကီးလေးတွေ ဒီမှာပါဗျ 😊 SG/JP/TH ၃ ခု "
+                     f"စမ်းကြည့်လို့ရပါတယ်နော်"], None)
         return ("reply_only",
-                [pick(f"{head}၊ အစမ်းကီးလေးတွေ အပေါ်က auto-reply စာထဲမှာ "
-                      f"ပါပါတယ်ဗျ — SG/JP/TH ၃ ခု စမ်းကြည့်လို့ရပါတယ်နော် 😊 "
-                      f"စမ်းပြီးရင် ဘယ်ဆာဗာ ကောင်းလဲ ပြောပေးပါဗျ",
-                      f"{head}၊ အစမ်းကီးလေးတွေက အပေါ်က auto-reply ထဲမှာ "
-                      f"ပါပါတယ်နော် 😊 SG/JP/TH ၃ ခုလုံး စမ်းကြည့်လို့ရပါတယ် — "
-                      f"စမ်းပြီးရင် ဘယ်ဟာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ")], None)
+                [f"{head}၊ ဘာလေး မတွေ့တာလဲနော် — အစမ်းကီးလေးလား၊ "
+                 f"ဝယ်ထားတဲ့ ကီးလေးလား။ ပြောပေးပါဗျ 😊"], None)
     if "payment_methods" in intents:
         # (v1.2.10, live 2026-12-03 23:17: "ဘာနဲ့ငွေပို့ရမလဲ" mid-buy-flow
         # got the generic fallback — no rule matched and the AI call

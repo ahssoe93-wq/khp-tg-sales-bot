@@ -36,14 +36,16 @@ from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, classify,
                          clean_tag_name, count_escalations_today, decide,
                          detect_months, detect_server, detect_server_latest,
                          detect_unavailable_server, extract_key_name,
-                         fmt_date_mm,
+                         find_near, find_reused, best_reused, fmt_date_mm,
                          fmt_time_mm, log_escalation, log_unknown_phrase,
                          looks_like_slip, myanmar_digits,
                          norm, now_mm,
                          ocr_slip, plan_key, read_new_unknowns,
-                         record_used_txn, slip_txns, swap_thank_you,
+                         record_used_txn, slip_txn_sets, slip_txns,
+                         swap_thank_you,
                          thank_you, credit_thank_you, server_down_message,
-                         server_fixed_message, used_txns)
+                         server_fixed_message, used_txns,
+                         qr_tid)
 
 log = logging.getLogger("khp_bot")
 
@@ -167,30 +169,53 @@ async def _issue_flow(update, context, st, user, customer, months, server,
     """Create + test-connect + send a key. Returns True on success."""
     pw = PANEL_PASSWORD
     plan = plan_key(customer, months, server, user.id)
+    # Every txn candidate the slip carries — the /ok path only has
+    # the stored txn (the pending strips raw_text/qr_text), and the
+    # stored txn may be an OCR fragment, so ALL of them are checked.
+    cands = set()
     if slip_ocr:
         if slip_ocr.get("date"):
             plan["slip_date"] = slip_ocr["date"]
         qr, oc = slip_txns(slip_ocr)
-        if qr:
-            plan["slip_txn"] = sorted(qr)[0]
-        elif oc:
-            plan["slip_txn"] = sorted(oc)[0]
+        complete, _frags = slip_txn_sets(slip_ocr)
+        cands |= set(qr) | set(oc)
+        if slip_ocr.get("txn"):
+            cands.add(slip_ocr["txn"])
+        if slip_ocr.get("txns"):
+            cands |= set(slip_ocr["txns"])
+        # The recorded payment txn: the QR payload tid first, then
+        # the complete txn stored at check time, then any complete
+        # txn here — NEVER an OCR fragment (live 2026-12-03 23:31:
+        # a fragment was recorded as the txn and the next re-send
+        # sailed past the exact-match check).
+        tid = qr_tid(slip_ocr.get("qr_text"))
+        if tid:
+            plan["slip_txn"] = tid
+        elif slip_ocr.get("txn_complete"):
+            plan["slip_txn"] = slip_ocr["txn_complete"]
+        elif complete:
+            plan["slip_txn"] = sorted(complete)[0]
         elif slip_ocr.get("txn"):
-            # Held verified slip (photo arrived earlier, server named
-            # later): the txn was stored with it.
             plan["slip_txn"] = slip_ocr["txn"]
-    # One payment = one key: re-check the txn right before issuing.
     txn = plan.get("slip_txn")
-    if txn and txn in used_txns(st):
+    # One payment = one key: re-check the txn right before issuing.
+    # (v1.2.11: fragment-aware, over EVERY extracted candidate — a
+    # fragment of a known txn IS that payment. The old check tested
+    # only the single chosen txn with an exact match, so a fragment
+    # sailed through both here and at the photo gate.)
+    matched = find_reused(cands, used_txns(st)) if cands else set()
+    if matched:
+        known = best_reused(cands, used_txns(st))
         await _send(update, context,
                     "ဒီ slip လေးနဲ့ ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ — "
                     "စစ်ဆေးနေပါတယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ 🙏")
         await _escalate(update, context, st, user, customer,
-                        f"DUPLICATE TXN at issue time: {txn}",
+                        f"DUPLICATE TXN at issue time: {known} "
+                        f"(extracted {','.join(sorted(cands))})",
                         slip_ocr=slip_ocr)
         await _alert_owner(context, st, user.id, customer,
                            "dup_txn",
-                           f"slip နံပါတ် {txn} နဲ့ ကီးထုတ်ပြီးသား",
+                           f"slip နံပါတ် {known} နဲ့ ကီးထုတ်ပြီးသား",
                            "ဝယ်သူကို စစ်ပေးနေတယ်လို့ ပြောပြီး /pending ထဲ "
                            "ထည့်ထားပါတယ်ဗျ")
         return False
@@ -333,6 +358,13 @@ async def _escalate(update, context, st, user, customer, reason,
                     f"date={slip_ocr.get('date')} "
                     f"recipient={slip_ocr.get('recipient')} "
                     f"qr={slip_ocr.get('qr_check')}")
+        # (v1.2.11) The extracted txn numbers, so a duplicate that
+        # slips past is diagnosable from this chat alone — no VPS
+        # SSH needed to see what the bot actually read.
+        if slip_ocr.get("txns"):
+            caption += f"\ntxns={','.join(slip_ocr['txns'])}"
+        if slip_ocr.get("txn_complete"):
+            caption += f" complete={slip_ocr['txn_complete']}"
     caption += f"\n\n/ok {pid} SG 3 — ကီးထုတ်ပေးရန်\n/no {pid} — မထုတ်ပါ"
     caption += ("\n\n⏳ ဝယ်သူ စောင့်နေပါတယ် — /ok နှိပ်ပေးရင် ကီးလေး "
                 "ထုတ်ပေးပါ့မယ်။")
@@ -418,18 +450,19 @@ async def _fraud_reject(update, context, st, user, customer, ocr, path,
     return pid
 
 
-async def _send_trial_keys(update, context, intro):
+async def _send_trial_keys(update, context, intro, closing=None):
     """Today's trial keys as one-tap-copy code blocks (the same
     <pre> format as /start) — used when a paying customer is asked
-    to try the servers before a swap."""
+    to try the servers before a swap. `closing` overrides the
+    default swap-flavoured line (v1.2.11: a trial ASK is not a
+    swap, and a server-down note is not either)."""
     await _send(update, context,
                 f"{intro}\n\n"
                 f"SG 🇸🇬\n<pre>{TRIAL_LINKS['SG']}</pre>\n\n"
                 f"JP 🇯🇵\n<pre>{TRIAL_LINKS['JP']}</pre>\n\n"
                 f"TH 🇹🇭\n<pre>{TRIAL_LINKS['TH']}</pre>\n\n"
                 f"{PASTE_LINE}\n\n"
-                f"ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ — အဲ့ဆာဗာနဲ့ "
-                f"လဲပေးပါ့မယ်ဗျ 🙏",
+                f"{closing or 'ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ — အဲ့ဆာဗာနဲ့ လဲပေးပါ့မယ်ဗျ 🙏'}",
                 parse_mode="HTML")
 
 
@@ -1066,7 +1099,10 @@ _ANSWERABLE_WHILE_WAITING = {
     # referral thank-you, "already told you", which app, same code,
     # and a country the bot does not sell.
     "referral", "already_told", "app_ask", "same_code_ask",
-    "server_unavailable"}
+    "server_unavailable", "cant_find",
+    # v1.2.11: a "can't find it" while waiting gets its answer too
+    # (trial keys / what is missing), never the checking line.
+}
 
 
 # The plain-truth line for a slip that has waited too long (used by
@@ -1165,6 +1201,15 @@ async def _answer_while_waiting(update, context, st, user, customer,
         # NOT re-asked here, and the waiting state is untouched.
         if replies:
             await _send(update, context, replies[0])
+        state_mod.save(st)
+        return True
+    if action == "trial_keys":
+        # (v1.2.11) Trial keys while a slip is being checked: serve
+        # the bot's own links, waiting state untouched.
+        await _send_trial_keys(
+            update, context,
+            replies[0] if replies else "အစမ်းကီးလေးတွေပါဗျ 😊",
+            closing="စမ်းပြီးရင် ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ 🙏")
         state_mod.save(st)
         return True
     if action not in ("reply_only", "follow_up") or not replies:
@@ -1529,6 +1574,13 @@ async def on_text(update, context):
         # completes the plan.
         for r in replies:
             await _send(update, context, r)
+    elif action == "trial_keys":
+        # (v1.2.11) The bot's OWN trial keys, sent as code blocks —
+        # never a pointer to another chat's auto-reply.
+        await _send_trial_keys(
+            update, context,
+            replies[0] if replies else "အစမ်းကီးလေးတွေပါဗျ 😊",
+            closing="စမ်းပြီးရင် ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ 🙏")
     else:
         for r in replies:
             await _send(update, context, r)
@@ -1685,6 +1737,16 @@ async def on_photo(update, context):
     # txn, because _escalate strips raw_text/qr_text).
     if all_txns:
         ocr["txn"] = sorted(all_txns)[0]
+    # v1.2.11: carry ALL extracted txns AND the complete one — the
+    # pending/held copies strip raw_text/qr_text, so without these
+    # the /ok re-check sees only the single stored txn (which may
+    # be an OCR fragment) and the reuse check is vacuous.
+    complete, _fragments = slip_txn_sets(ocr)
+    ocr["txns"] = sorted(all_txns)
+    ocr["txn_complete"] = sorted(complete)[0] if complete else None
+    # Near-match, computed once for gate (6): a one-digit OCR
+    # misread of a known txn (v1.2.11 — see find_near).
+    near = find_near(all_txns, used_txns(st))
     # (1) Bare QR: a decodable QR but no printed amount / recipient /
     # date. The QR payload carries NO amount, so it cannot verify a
     # payment on its own — keep the tid for later matching and ask
@@ -1714,14 +1776,21 @@ async def on_photo(update, context):
             "ပို့ပေးပါဗျ 🙏")
         return
     # (3) Reused txn — this slip already paid for a key. Definitive.
-    reused = all_txns & used_txns(st)
+    # (v1.2.11: fragment-aware — an OCR fragment of a known txn IS
+    # that payment. Live 2026-12-03 23:31: a screenshot re-send
+    # read '01004354071028280707' as '0100435407' + '1028280707';
+    # the old exact-match missed both and a third key was issued
+    # for one payment.)
+    reused = find_reused(all_txns, used_txns(st))
     if reused:
+        known = best_reused(all_txns, used_txns(st))
         ocr["txn_reused"] = True
         ocr["confident"] = False
-        log.warning("slip rejected: reused txn user %s", user.id)
+        log.warning("slip rejected: reused txn %s (extracted %s) user %s",
+                    known, sorted(all_txns), user.id)
         await _fraud_reject(
             update, context, st, user, customer, ocr, path, "fraud_reused",
-            f"REUSED TXN {sorted(reused)[0]}",
+            f"REUSED TXN {known} (extracted {','.join(sorted(all_txns))})",
             "ဒီ slip နံပါတ်လေးနဲ့ ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ — "
             "slip အသစ်လေး ပို့ပေးပါဗျ 🙏")
         return
@@ -1803,7 +1872,13 @@ async def on_photo(update, context):
     # nothing to check for reuse and nothing to record, so a re-sent
     # slip issues a second key (live 2026-12-03 22:39 + 22:45: one
     # payment, two keys). Never auto-issue it.
-    if not ocr.get("confident") or not all_txns:
+    # v1.2.11: the same holds for a slip with NO COMPLETE txn —
+    # OCR fragments only (live 2026-12-03 23:31: a screenshot split
+    # the 20-digit txn in two and a third key was issued). And a
+    # NEAR-match txn (one digit off a known txn) is a possible OCR
+    # misread of that payment — escalate for a human look, never
+    # auto-issue, never auto-reject.
+    if not ocr.get("confident") or not all_txns or not complete or near:
         # A printed amount that matches NO plan (with a recipient) is
         # worth an immediate owner alert of its own — the customer
         # paid *something*, just not a plan price.
@@ -1820,9 +1895,17 @@ async def on_photo(update, context):
                     "စစ်ပေးနေပါတယ်ဗျ၊ ခဏလေးစောင့်ပေးနော် — ရတာနဲ့ "
                     "ကီးလေး ပို့ပေးပါ့မယ်ဗျ။")
         pid = await _escalate(update, context, st, user, customer,
-                              ("NO TXN EXTRACTED — verify with vision"
-                               if ocr.get("confident") else
-                               "OCR not confident — verify with vision"),
+                              ("NEAR-MATCH TXN "
+                               f"{sorted(near)[0]} — possible OCR misread "
+                               "of a used txn, verify with vision"
+                               if near else
+                               ("NO COMPLETE TXN — OCR fragments only "
+                                f"({','.join(sorted(_fragments))}) — verify "
+                                "with vision"
+                                if ocr.get("confident") and all_txns else
+                                ("NO TXN EXTRACTED — verify with vision"
+                                 if ocr.get("confident") else
+                                 "OCR not confident — verify with vision"))),
                               slip_ocr=ocr, photo_path=path)
         await _alert_owner(context, st, user.id,
                            customer, "pending",
@@ -1855,6 +1938,14 @@ async def on_photo(update, context):
             up = [x for x in ("SG", "TH", "JP") if x not in down]
             await _send(update, context,
                         server_down_message(customer.get("form"), s, up))
+            # (v1.2.11) The down message promises the trial keys in
+            # the next message — send the bot's OWN links here, not
+            # a pointer to another chat's auto-reply.
+            if up:
+                await _send_trial_keys(
+                    update, context, "ဒီနေ့ရဲ့ အစမ်းကီးလေးတွေပါဗျ 😊",
+                    closing=("ဆာဗာ ပြင်ပြီးတာနဲ့ အကြောင်းကြားပေးပါ့မယ် "
+                             "ဗျ 🙏"))
             st.setdefault("server_down_notified", []).append({
                 "user_id": user.id, "name": customer.get("name", ""),
                 "server": s,
@@ -1871,7 +1962,11 @@ async def on_photo(update, context):
         held_ocr = {k: v for k, v in ocr.items()
                     if k not in ("raw_text", "qr_text")}
         if held_txns:
-            held_ocr["txn"] = held_txns[0]
+            # (v1.2.11) The stored txn must be the COMPLETE one —
+            # sorted(all_txns)[0] can be an OCR fragment, and the
+            # /ok re-check would then miss the reuse.
+            held_ocr["txn"] = (ocr.get("txn_complete")
+                               or held_txns[0])
         customer["verified_slip"] = {"ocr": held_ocr, "months": months}
         customer["checking_slip"] = False
         customer["awaiting_slip"] = True

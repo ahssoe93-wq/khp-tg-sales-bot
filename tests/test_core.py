@@ -1549,3 +1549,131 @@ class TestV1210(unittest.TestCase):
         self.assertLess(len(replies[0]), 30)
         self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", replies[0])
         self.assertNotIn("ဘယ်နှစ်လယူမလဲနော်", replies[0])
+
+
+class TestV1211(unittest.TestCase):
+    """v1.2.11 (live 2026-12-03 23:30-23:32): the v1.2.9 fraud fix
+    FAILED live — a screenshot re-send of the Kyaw Myo Lynn KBZPay
+    slip (txn 01004354071028280707) issued a THIRD key for one
+    payment. Root cause, proven by replaying the bot's own OCR on a
+    degraded copy of that slip: the QR fails to decode and OCR splits
+    the 20-digit txn into two 10-digit runs ('0100435407' +
+    '1028280707'), which the old exact-match reuse check never
+    matched. Also: trial asks got a dead "auto-reply" pointer (this
+    chat has no auto-reply), "auto reply စာမတွေ့ဘူး" got the generic
+    fallback, and "ဖေး" / "pay" / bare "နံပါတ်" bypassed the payment
+    rule and got a vague AI deflection."""
+
+    KNOWN = "01004354071028280707"  # Kyaw Myo Lynn, SG 3mo, in the seed
+
+    def _decide(self, intents, ctx=None, cust=None):
+        cust = cust or {"name": "Test", "form": None}
+        return core.decide(cust, intents, None, None, None, ctx or {})
+
+    def _used(self):
+        return core.used_txns({"issued_keys": []})
+
+    # ---- (a) fragmented txn --------------------------------------
+    def test_fragmented_txn_matches_seed(self):
+        # The exact live fragments: OCR split the 20-digit txn in
+        # two. The reuse check must catch them.
+        frags = {"0100435407", "1028280707"}
+        self.assertIn(self.KNOWN, core.find_reused(frags, self._used()))
+
+    def test_best_reused_names_the_right_txn(self):
+        # The shared KBZPay prefix '0100435407' matches two known
+        # txns (Kyaw Myo Lynn's and Hein Htet's) — the suffix
+        # fragment is what identifies the payment, so the txn
+        # matching the MOST candidates wins.
+        frags = {"0100435407", "1028280707"}
+        self.assertEqual(core.best_reused(frags, self._used()),
+                         self.KNOWN)
+
+    def test_exact_txn_still_matches(self):
+        self.assertIn(self.KNOWN,
+                      core.find_reused({self.KNOWN}, self._used()))
+
+    def test_fresh_txn_misses(self):
+        fresh = {"01009998887776665555"}
+        self.assertEqual(core.find_reused(fresh, self._used()), set())
+        self.assertIsNone(core.best_reused(fresh, self._used()))
+
+    # ---- (b) one-digit OCR error ---------------------------------
+    def test_one_digit_error_is_near_not_reuse(self):
+        # One digit off: a possible misread of the known txn — NOT
+        # an exact reuse, but close enough to escalate, never issue.
+        err = "01004354071028280708"
+        self.assertNotIn(self.KNOWN,
+                         core.find_reused({err}, self._used()))
+        self.assertIn(self.KNOWN, core.find_near({err}, self._used()))
+        # Three digits off: a different payment, no escalation.
+        self.assertEqual(
+            core.find_near({"01004354071028280999"}, self._used()),
+            set())
+        self.assertEqual(
+            core.find_near({"01009998887776665555"}, self._used()),
+            set())
+
+    # ---- slip_txn_sets -------------------------------------------
+    def test_slip_txn_sets_fragments_vs_complete(self):
+        # A KBZPay slip whose OCR split the txn: fragments only.
+        ocr = {"raw_text": "KBZPay 0100435407 1028280707",
+               "qr_text": None, "recipient": "U Aung Hein Soe"}
+        complete, frags = core.slip_txn_sets(ocr)
+        self.assertEqual(complete, set())
+        self.assertEqual(frags, {"0100435407", "1028280707"})
+        # A Wave slip's 10-digit txn IS complete.
+        wave = {"raw_text": "Wave 3521904479", "qr_text": None,
+                "recipient": "Than Zaw Oo"}
+        complete, frags = core.slip_txn_sets(wave)
+        self.assertEqual(complete, {"3521904479"})
+        self.assertEqual(frags, set())
+        # A clean KBZPay slip's 20-digit txn is complete.
+        kbz = {"raw_text": "01004354071028280707", "qr_text": None,
+               "recipient": "U Aung Hein Soe"}
+        complete, frags = core.slip_txn_sets(kbz)
+        self.assertEqual(complete, {"01004354071028280707"})
+        self.assertEqual(frags, set())
+
+    # ---- (e) payment phrasings -----------------------------------
+    def test_pay_shorthand_phrasings(self):
+        for t in ("ဖေး", "pay", "နံပါတ်ပေးပါ", "လွှဲရမယ့် နံပါတ်",
+                  "နံပါတ်လေး", "လွှဲ"):
+            self.assertIn("payment_methods", core.classify(t), t)
+        action, replies, _p = self._decide({"payment_methods"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("09763423467", replies[0])
+        self.assertIn("09668560403", replies[0])
+
+    def test_credit_message_still_asks_server_not_payment(self):
+        # "လွှဲ" is a payment keyword now, but a credit message
+        # (months named, no server) still asks the server first —
+        # the payment details must not hijack the credit flow.
+        intents = core.classify(
+            "နောက်နေ့ ငွေလွှဲမယ် ခု ကီးထုတ်ပေးပါ 1 လစာ")
+        self.assertIn("credit", intents)
+        action, _r, _p = self._decide(intents, {"text_months": 1})
+        self.assertEqual(action, "ask_server")
+
+    # ---- trial + can't find --------------------------------------
+    def test_trial_ask_serves_trial_keys_action(self):
+        self.assertIn("trial", core.classify("အစမ်းကီးပေးပါ"))
+        action, replies, _p = self._decide({"trial"})
+        self.assertEqual(action, "trial_keys")
+        self.assertNotIn("auto-reply", replies[0])
+        self.assertNotIn("auto reply", replies[0])
+
+    def test_cant_find_trial_serves_trial_keys(self):
+        intents = core.classify("auto reply စာမတွေ့ဘူး")
+        self.assertIn("cant_find", intents)
+        self.assertIn("trial", intents)
+        action, replies, _p = self._decide(intents)
+        self.assertEqual(action, "trial_keys")
+        self.assertNotIn("auto-reply", replies[0])
+
+    def test_cant_find_alone_never_falls_back(self):
+        for t in ("မတွေ့ပါ", "ကီးမတွေ့ဘူး", "ရှာမတွေ့ဘူး"):
+            self.assertIn("cant_find", core.classify(t), t)
+        action, replies, _p = self._decide({"cant_find"})
+        self.assertEqual(action, "reply_only")
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", replies[0])

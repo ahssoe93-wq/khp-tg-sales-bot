@@ -1,4 +1,4 @@
-"""AI talk layer (v1.2.10) — free Gemini, talk ONLY.
+"""AI talk layer (v1.2.11) — free Gemini, talk ONLY.
 
 The bot is a keyword machine; the user wants it to talk like a human
 (user 2026-12-03 18:37: "bot က လူလို သဘာဝကျအောင် ပြောနိုင်တဲ့ ai").
@@ -67,14 +67,33 @@ only costs time when the first call actually failed, and it is
 what turns a template fallback into a natural reply. See
 ai_reply + _retryable below.
 
+v1.2.11 (fragmented-txn fraud hole + trial dead-pointer + payment
+bypasses — live 2026-12-03 23:30-23:32): the v1.2.9 fix FAILED live —
+a screenshot re-send of the Kyaw Myo Lynn slip issued a THIRD key.
+Root cause (proven by replaying the bot's own OCR on a degraded
+copy of the slip): OCR splits the 20-digit KBZPay txn into two
+10-digit runs ('0100435407' + '1028280707'), which the old
+exact-match reuse check never matched — and the issue-time re-check
+used the same fragment. Fix: fragment-aware reuse matching
+(substring), a no-COMPLETE-txn gate (fragments only = escalate,
+never auto-issue), a near-match (Hamming ≤2) escalate, and the
+issue-time re-check over EVERY extracted candidate. Also: trial
+asks now serve the bot's OWN trial keys (the "auto-reply" pointer
+was dead in this chat), "can't find X" never gets the fallback,
+"ဖေး"/"pay"/bare "နံပါတ်"/bare "လွှဲ" are payment keywords, and
+the payment numbers are in AI_SYSTEM so even an AI answer gives
+them. See sales_core.slip_txn_sets/find_reused/find_near and
+handlers.on_photo gates (3)/(6) + _issue_flow.
+
 Safety rules (hard):
 - The key comes only from the GEMINI_API_KEY environment variable
   (the VPS .env, set by the user from his Google AI Studio key).
   No key anywhere in code, tests, logs or the repo.
-- One call per incoming message, 10s timeout, no retries. A 503 /
-  429 / timeout / empty reply / a reply carrying a link or an ss://
-  key all return None — the caller then sends the dictated
-  fallback, never leaves a customer unanswered, never crashes.
+- One call per incoming message (plus ONE retry on timeout/5xx,
+  v1.2.10), 10s timeout per attempt. A 503 / 429 / timeout /
+  empty reply / a reply carrying a link or an ss:// key all return
+  None — the caller then sends the dictated fallback, never leaves
+  a customer unanswered, never crashes.
 - This module never raises: every failure path returns None.
 - The live test (2026-12-03, connector helper) showed the model
   can split one reply across several response parts — so the reply
@@ -126,7 +145,10 @@ AI_SYSTEM = (
     "with ဗျ. Only SG, JP, TH servers exist — never mention another. "
     "Prices: 1 month 400GB 4,000 Ks; 2 months 1000GB 7,000 Ks; "
     "3 months 1500GB 10,000 Ks. Trial keys exist. Payment "
-    "(KPay/Wave) comes first, key after the slip. If they want to "
+    "(KPay/Wave) comes first, key after the slip. Payment numbers: "
+    "KPay 09763423467 (U Aung Hein Soe), Wave 09668560403 (Than Zaw "
+    "Oo), note 'Payment' — if asked how to pay, ALWAYS give these "
+    "numbers, never a vague deflection. If they want to "
     "buy, ask server and months. Keep it 1–3 short lines. Match "
     "their language (Burmese unless English). Never send or invent "
     "a link, key, price, or server. GB is the key's usage limit "
