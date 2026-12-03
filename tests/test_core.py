@@ -1948,3 +1948,145 @@ class TestExtractionV1213(unittest.TestCase):
         # The diagnostic line is the txn line as thresh160 read it
         # (fragments) — the owner sees what the bot actually read.
         self.assertIn("0100435407", r.get("diag_line", ""))
+
+class TestCreditDurationLatePayV1214(unittest.TestCase):
+    """v1.2.14, live 2026-12-04 01:42: a credit buyer asked
+    "အကြွေးတလအထိရတာလား" (can credit last up to one month?) and
+    the bot misread "1 လ" as a 1-month PLAN and started a sale;
+    the same buyer then said "လကုန်မှပေးမယ်" (I'll pay at
+    month-end) and the bot accepted it with "ရပါတယ်နော်".
+    Credit is 3 days max — the duration question gets the policy
+    answer, a late date is always declined."""
+
+    def _decide(self, intents, ctx=None, months=None, server=None):
+        return core.decide({"name": "Test", "form": None}, intents,
+                           months, server, None, ctx or {})
+
+    # ---- credit_duration intent ---------------------------------
+    def test_duration_question_classifies(self):
+        for t in ("အကြွေးတလအထိရတာလား", "အကြွေး ၁ လအထိရတာလား",
+                  "အကြွေးတလရလား", "အကြွေး ဘယ်လောက်ကြာရမလဲ",
+                  "အကြွေးဘယ်နှရက်ရလဲ", "အကြွေးတလ"):
+            self.assertIn("credit_duration", core.classify(t), t)
+
+    def test_duration_question_does_not_classify(self):
+        # A credit REQUEST, a buy on credit, and the debt list are
+        # not duration questions — they keep their own flows.
+        self.assertNotIn("credit_duration",
+                         core.classify("အကြွေးရလား"))
+        self.assertNotIn("credit_duration",
+                         core.classify("အကြွေးနဲ့ ၁ လယူမယ်"))
+        self.assertNotIn("credit_duration",
+                         core.classify("အကြွေးဘယ်လောက်ပေးရမလဲ"))
+        self.assertNotIn("credit_duration",
+                         core.classify("အကြွေး ၃ လရလား"))
+
+    def test_duration_question_answers_policy_not_sale(self):
+        # The live bug: with months=1 in the message the bot said
+        # "1 လ ယူမယ်နော်" and asked the server. Now it answers
+        # the policy — reply_only, no plan, no server question.
+        action, replies, hint = self._decide(
+            {"credit", "credit_duration"},
+            {"text_months": 1, "text_server": None}, months=1)
+        self.assertEqual(action, "reply_only")
+        self.assertIsNone(hint)
+        self.assertIn("၃ ရက်", replies[0])
+        self.assertIn("တစ်လအထိ", replies[0])
+        self.assertNotIn("ယူမယ်နော်", replies[0])
+        self.assertNotIn("SG လား", replies[0])
+
+    def test_duration_question_beats_stale_plan(self):
+        # Even with a stored plan (months/server left over from an
+        # earlier flow) the question wins — never a sale.
+        action, replies, _p = self._decide(
+            {"credit", "credit_duration"},
+            {"text_months": 1}, months=1, server="SG")
+        self.assertEqual(action, "reply_only")
+        self.assertIn("၃ ရက်", replies[0])
+
+    # ---- late_pay intent -----------------------------------------
+    def test_late_pay_classifies(self):
+        for t in ("လကုန်မှပေးမယ်", "လကုန်မှ လွှဲမယ်",
+                  "နောက်လ ပေးမယ်", "နောက်တစ်လ လွှဲပါ့မယ်",
+                  "next month I'll pay", "I'll pay later",
+                  "လကုန်မှ ပေးပါ"):
+            self.assertIn("late_pay", core.classify(t), t)
+
+    def test_late_pay_does_not_classify(self):
+        # Tomorrow / the day after are INSIDE the 3-day window —
+        # they stay ordinary pay promises, never a decline.
+        self.assertNotIn("late_pay", core.classify("မနက်ဖြန် ပေးမယ်"))
+        self.assertNotIn("late_pay",
+                         core.classify("နောက်နေ့ ငွေလွှဲမယ်"))
+        self.assertNotIn("late_pay", core.classify("လကုန်"))
+        self.assertNotIn("late_pay", core.classify("ပေးမယ်"))
+
+    def test_late_pay_declines_and_restates_deadline(self):
+        action, replies, _p = self._decide({"late_pay", "pay_promise"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("၃ ရက်", replies[0])
+        self.assertIn("မရဘူးနော်", replies[0])
+        self.assertNotIn("ရပါတယ်နော်", replies[0])
+        self.assertNotIn("လွှဲပေးလိုက်ပါနော်", replies[0])
+
+    def test_late_pay_names_known_deadline(self):
+        day3 = datetime.datetime(2026, 12, 7, 10, 0, tzinfo=core.MM)
+        day3_ms = int(day3.timestamp() * 1000)
+        _a, replies, _p = self._decide(
+            {"late_pay", "pay_promise"},
+            {"unpaid_credit": [{"key_tag": "T__4_3_2027",
+                                "day3_ms": day3_ms}]})
+        self.assertIn("07/12/2026", replies[0])
+
+    # ---- regressions: the 1-month plan still works ---------------
+    def test_one_month_buy_intent_still_works(self):
+        intents = core.classify("၁ လယူမယ်")
+        self.assertIn("buy", intents)
+        self.assertNotIn("credit_duration", intents)
+        action, replies, _p = self._decide(
+            intents, {"text_months": 1, "text_server": "SG"})
+        self.assertEqual(action, "ask_slip")
+        self.assertIn("1 လ (SG)", replies[0])
+
+    def test_buy_on_credit_still_uses_plan(self):
+        # "အကြွေးနဲ့ ၁ လယူမယ်" IS a plan choice — it issues on
+        # credit for 1 month, it does not get the policy answer.
+        intents = core.classify("အကြွေးနဲ့ ၁ လယူမယ်")
+        self.assertIn("credit", intents)
+        self.assertNotIn("credit_duration", intents)
+        action, _r, hint = self._decide(
+            intents, {"text_months": 1, "text_server": "SG"})
+        self.assertEqual(action, "issue_credit")
+        self.assertEqual(hint, (1, "SG"))
+
+    def test_credit_request_still_asks_months(self):
+        action, replies, _p = self._decide({"credit"})
+        self.assertEqual(action, "ask_months")
+        self.assertIn("ဘယ်ဆာဗာလေး", replies[0])
+
+    # ---- credit thank-you carries the deadline -------------------
+    def test_credit_thank_you_states_deadline(self):
+        day3 = datetime.datetime(2026, 12, 7, 10, 0, tzinfo=core.MM)
+        text = core.credit_thank_you(None, "TH", 3, "4_3_2027",
+                                     10000, day3)
+        self.assertIn("၃ ရက်အတွင်း", text)
+        self.assertIn("07/12/2026", text)
+        self.assertNotIn("အဆင်ပြေတဲ့အချိန်မှ", text)
+
+    def test_credit_thank_you_default_deadline(self):
+        # No deadline passed in: still a 3-day deadline, never the
+        # old "when convenient" wording.
+        text = core.credit_thank_you(None, "SG", 1, "4_1_2027", 4000)
+        self.assertIn("၃ ရက်အတွင်း", text)
+        self.assertNotIn("အဆင်ပြေတဲ့အချိန်မှ", text)
+
+    def test_credit_deadline_str(self):
+        day3 = datetime.datetime(2026, 12, 7, 10, 0, tzinfo=core.MM)
+        day3_ms = int(day3.timestamp() * 1000)
+        self.assertEqual(
+            core.credit_deadline_str(
+                {"unpaid_credit": [{"day3_ms": day3_ms}]}),
+            "07/12/2026")
+        self.assertIsNone(core.credit_deadline_str({}))
+        self.assertIsNone(core.credit_deadline_str(
+            {"unpaid_credit": []}))

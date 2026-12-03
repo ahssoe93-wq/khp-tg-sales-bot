@@ -37,7 +37,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from . import panels, state as state_mod
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
                      PLANS, TRIAL_LINKS, VERSION)
-from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
+from .sales_core import (MM, CREDIT_DAYS, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
                          classify, classify_photo,
                          clean_tag_name, count_escalations_today, decide,
                          detect_months, detect_server, detect_server_latest,
@@ -330,10 +330,17 @@ async def _issue_flow(update, context, st, user, customer, months, server,
               "checking_pressure"):
         customer.pop(k, None)
     if is_credit:
+        # (v1.2.14) The deadline the thank-you states is the SAME
+        # day3 the credit tracker enforces: one issued_dt for both,
+        # so the message date and the day-3 delete can never drift
+        # across midnight.
+        issued_dt = now_mm()
+        deadline_dt = issued_dt + datetime.timedelta(
+            days=CREDIT_DAYS)
         await _send(update, context, credit_thank_you(
             customer.get("form"), server, months, plan["named"],
-            plan["price"]))
-        _record_credit(st, user, customer, plan)
+            plan["price"], deadline_dt))
+        _record_credit(st, user, customer, plan, issued_dt=issued_dt)
     else:
         old_slip = False
         if plan.get("slip_date"):
@@ -355,6 +362,12 @@ async def _issue_flow(update, context, st, user, customer, months, server,
         "buyer_user_id": user.id, "buyer_name": customer.get("name", ""),
         "issued_ms": now_ms, "txn": txn, "pay": pay,
         "amount_ks": plan["price"], "credit": bool(is_credit)})
+    if not is_credit:
+        # (v1.2.14) A paid key settles a credit debt of the same
+        # amount: the credit entry is marked paid, or the day-3
+        # delete would fire on a key the customer already paid
+        # for — nothing ever set paid=True before.
+        _mark_credit_paid(st, user.id, plan["price"])
     if txn:
         record_used_txn(txn, {"source": "issued",
                               "buyer": plan["tag"], "server": server})
@@ -372,12 +385,34 @@ async def _issue_flow(update, context, st, user, customer, months, server,
     return True, verdict
 
 
-def _record_credit(st, user, customer, plan):
+def _mark_credit_paid(st, user_id, amount_ks):
+    """Mark the oldest unpaid credit entry for this buyer whose
+    amount matches a paid key as paid (v1.2.14). One payment
+    settles one debt; a different amount never matches, so a paid
+    purchase of something else can never clear a credit by
+    accident. Returns the entry marked, or None."""
+    cands = [e for e in st.get("credit_queue", [])
+             if e.get("buyer_user_id") == user_id
+             and not e.get("paid") and not e.get("deleted")
+             and e.get("amount_ks") == amount_ks]
+    if not cands:
+        return None
+    cands.sort(key=lambda e: e.get("issued_ms", 0))
+    cands[0]["paid"] = True
+    state_mod.save(st)
+    log.info("credit paid: %s (%s Ks)", cands[0]["key_tag"], amount_ks)
+    return cands[0]
+
+
+def _record_credit(st, user, customer, plan, issued_dt=None):
     q = st.setdefault("credit_queue", [])
     if any(e.get("key_tag") == plan["tag"] for e in q):
         return
-    issued_ms = int(now_mm().timestamp() * 1000)
-    issued_dt = now_mm()
+    issued_dt = issued_dt or now_mm()
+    # (v1.2.14) day1/day2/day3 are computed from the SAME issued_dt
+    # the thank-you message states as the deadline — one instant,
+    # never two now_mm() calls that can straddle midnight.
+    issued_ms = int(issued_dt.timestamp() * 1000)
     q.append({
         "buyer_user_id": user.id, "buyer_name": customer.get("name", ""),
         "buyer_username": user.username, "key_tag": plan["tag"],
@@ -1267,6 +1302,10 @@ _ANSWERABLE_WHILE_WAITING = {
     "server_unavailable", "cant_find",
     # v1.2.11: a "can't find it" while waiting gets its answer too
     # (trial keys / what is missing), never the checking line.
+    # v1.2.14: a credit-duration question or a late-pay promise
+    # while waiting gets its policy answer too — both are real
+    # questions with reply_only answers, never a checking line.
+    "credit_duration", "late_pay",
 }
 
 
@@ -1475,7 +1514,12 @@ async def on_text(update, context):
     # Credit flag: the customer asked for credit in an earlier message
     # and is now completing the plan — the completed plan issues on
     # credit instead of asking for a slip (see the ask_slip action).
-    if "credit" in intents and "debt_ask" not in intents:
+    # (v1.2.14) A credit DURATION question or a late-pay promise is
+    # NOT a credit ask: "အကြွေးတလအထိရတာလား" must never arm a
+    # later plan to issue on credit without a slip.
+    if "credit" in intents and "debt_ask" not in intents \
+            and "credit_duration" not in intents \
+            and "late_pay" not in intents:
         customer["wants_credit"] = True
     # Multi-key order (SBH II: "AungKaw SG 3လစာ" then "NayWin JP
     # 1လစာ"): a NEW plan while a slip is awaited for an old one is
@@ -2159,13 +2203,25 @@ async def credit_job(context):
                              e["key_tag"], used)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("credit cap disable failed: %s", exc)
+        # (v1.2.14) Reminders name the deadline — the customer was
+        # told the date at issue time, and the reminder repeats it,
+        # so "I didn't know when" is never the excuse.
+        deadline = ""
+        try:
+            deadline = fmt_date_mm(datetime.datetime.fromtimestamp(
+                e["day3_ms"] / 1000, tz=MM))
+        except Exception:
+            pass
         if not e.get("reminded1") and now_ms >= e.get("day1_ms", 0):
             try:
                 await context.bot.send_message(
                     chat_id=uid,
                     text=f"မင်္ဂလာပါဗျ 😊 {e['key_tag']} ကီးလေးအတွက် "
                          f"{e['amount_ks']:,} ကျပ်လေး လွှဲဖို့ "
-                         f"သတိပေးပါရစေနော် 🙏")
+                         f"သတိပေးပါရစေနော် 🙏"
+                         + (f"\n\n{deadline} နောက်ဆုံးထားပြီး "
+                            f"လွှဲပေးပါဗျ — ၃ ရက်ပြည့်ရင် ကီးလေး "
+                            f"ပိတ်သွားမှာပါဗျ။" if deadline else ""))
                 e["reminded1"] = True
                 changed = True
             except Exception:
@@ -2176,7 +2232,10 @@ async def credit_job(context):
                     chat_id=uid,
                     text=f"မင်္ဂလာပါဗျ 😊 {e['key_tag']} ကီးလေးအတွက် "
                          f"{e['amount_ks']:,} ကျပ်လေး လွှဲပေးဖို့ "
-                         f"သတိပေးပါရစေနော် 🙏")
+                         f"သတိပေးပါရစေနော် 🙏"
+                         + (f"\n\nမနက်ဖြန် {deadline} နောက်ဆုံးရက်ပါဗျ — "
+                            f"မလွှဲသေးရင် ကီးလေး ပိတ်သွားမှာပါ။"
+                            if deadline else ""))
                 e["reminded2"] = True
                 changed = True
             except Exception:

@@ -1763,7 +1763,7 @@ class TestVersionCommandV1212(FlowTestCase):
         self._run_version(FakeUser(uid=OWNER_ID, first_name="Owner"))
         self.assertEqual(len(self.bot.sent), 1)
         reply = self.bot.sent[0][1]
-        self.assertIn("v1.2.13", reply)
+        self.assertIn("v1.2.14", reply)
         self.assertIn("seed txns: 148", reply)
         self.assertIn("runtime txns: 124", reply)
         self.assertIn("state ထဲ ထုတ်ပြီးသား ကီး: 0", reply)
@@ -2023,3 +2023,100 @@ class TestV1213(FlowTestCase):
                             for t in self._customer_texts()))
         self.assertTrue(any("မထုတ်ဘူးလို့ ပြောလိုက်ပြီဗျ" in t
                             for t in self._owner_texts()))
+
+class TestCreditDurationLatePayV1214(FlowTestCase):
+    """v1.2.14, live 2026-12-04 01:42: a credit buyer asked
+    "အကြွေးတလအထိရတာလား" and the bot started a sale; then
+    "လကုန်မှပေးမယ်" and the bot accepted month-end. Credit is
+    3 days max — the question gets the policy, a late date is
+    declined, and the credit thank-you names the deadline."""
+
+    def test_duration_question_answers_policy_not_sale(self):
+        self._text("အကြွေးတလအထိရတာလား")
+        reply = self._customer_texts()[-1]
+        self.assertIn("၃ ရက်", reply)
+        self.assertNotIn("ယူမယ်နော်", reply)
+        self.assertNotIn("SG လား", reply)
+        # No server buttons: reply_only sends no keyboard.
+        self.assertTrue(all(k.get("reply_markup") is None
+                            for _c, _t, k in self.bot.sent))
+        # A question must never arm a later credit issue.
+        self.assertFalse(self._customer().get("wants_credit"))
+
+    def test_duration_question_digit_form(self):
+        self._text("အကြွေး ၁ လအထိရတာလား")
+        reply = self._customer_texts()[-1]
+        self.assertIn("၃ ရက်", reply)
+        self.assertNotIn("ယူမယ်နော်", reply)
+        self.assertFalse(self._customer().get("wants_credit"))
+
+    def test_late_pay_declined_with_deadline(self):
+        _seed_credit(self.st)
+        e = self.st["credit_queue"][0]
+        # Fixed deadline so the reply's date is exact.
+        import datetime as _dt
+        day3 = _dt.datetime(2026, 12, 7, 10, 0, tzinfo=sales_core.MM)
+        e["day3_ms"] = int(day3.timestamp() * 1000)
+        self._text("လကုန်မှပေးမယ်")
+        reply = self._customer_texts()[-1]
+        self.assertIn("၃ ရက်", reply)
+        self.assertIn("07/12/2026", reply)
+        self.assertIn("မရဘူးနော်", reply)
+        self.assertNotIn("ရပါတယ်နော်", reply)
+        self.assertNotIn("လွှဲပေးလိုက်ပါနော်", reply)
+        self.assertFalse(self._customer().get("wants_credit"))
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_credit_issue_records_deadline(self, _mock_issue):
+        self._text("နောက်နေ့ ငွေလွှဲမယ် ခု ကီးထုတ်ပေးပါ SG 1 လစာ")
+        self.assertEqual(len(self.st["credit_queue"]), 1)
+        e = self.st["credit_queue"][0]
+        self.assertEqual(e["buyer_user_id"], self.user.id)
+        self.assertEqual(e["server"], "SG")
+        self.assertEqual(e["amount_ks"], 4000)
+        # Deadline is exactly issue + 3 days — one instant for the
+        # message and the tracker, never two now_mm() calls.
+        self.assertEqual(e["day3_ms"] - e["issued_ms"],
+                         3 * 24 * 3600 * 1000)
+        self.assertEqual(e["day2_ms"] - e["issued_ms"],
+                         2 * 24 * 3600 * 1000)
+        self.assertEqual(e["day1_ms"] - e["issued_ms"],
+                         1 * 24 * 3600 * 1000)
+        self.assertFalse(e.get("paid"))
+        self.assertFalse(e.get("deleted"))
+        texts = self._customer_texts()
+        self.assertTrue(any("၃ ရက်အတွင်း" in t for t in texts))
+        self.assertTrue(any("နောက်ဆုံးထား" in t for t in texts))
+        self.assertFalse(any("အဆင်ပြေတဲ့အချိန်မှ" in t for t in texts))
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_paid_slip_marks_credit_paid(self, _mock_issue):
+        # A credit customer who pays must never be day-3 deleted:
+        # the paid slip settles the matching credit entry.
+        _seed_credit(self.st)  # amount 4000
+        self._callback("buy:m:1")
+        self._callback("buy:s:SG")
+        with mock.patch.object(
+                handlers, "ocr_slip",
+                return_value=_ocr(4000,
+                                  raw_text="01006665554443332222")):
+            self._photo(SLIP)
+        self.assertEqual(len(self.st["issued_keys"]), 1)
+        self.assertTrue(self.st["credit_queue"][0].get("paid"))
+
+    def test_credit_job_day1_reminder_names_deadline(self):
+        _seed_credit(self.st)
+        e = self.st["credit_queue"][0]
+        e["day1_ms"] = _now_ms() - 1000
+        e["day2_ms"] = _now_ms() + 24 * 3600 * 1000
+        e["day3_ms"] = _now_ms() + 3 * 24 * 3600 * 1000
+        with mock.patch.object(handlers.panels, "get_key_status",
+                               return_value=None):
+            asyncio.run(handlers.credit_job(self.ctx))
+        self.assertTrue(e.get("reminded1"))
+        texts = [t for c, t, _k in self.bot.sent if c == self.user.id]
+        self.assertTrue(any("သတိပေး" in t for t in texts))
+        self.assertTrue(any("နောက်ဆုံးထား" in t for t in texts))
+        self.assertFalse(e.get("deleted"))

@@ -1338,6 +1338,47 @@ def classify(text, has_photo=False):
         out.add("pay_promise")
     if has(t, "အကြွေး", "အကြွေးနဲ့", "credit", "ချေးပေး", "ခေတ္တယူ"):
         out.add("credit")
+    # Credit DURATION question (v1.2.14, live 2026-12-04 01:42:
+    # "အကြွေးတလအထိရတာလား" — "can credit last up to one month?" —
+    # was misread as a 1-month PLAN ("1 လ ယူမယ်နော်") and the bot
+    # started a sale the buyer never asked for. The "တလ" in a
+    # credit question is the DURATION being asked about, never a
+    # plan choice — credit words win. It fires only on a real
+    # duration question: a duration word ("တလ" / "ဘယ်နှရက်" /
+    # "ဘယ်လောက်ကြာ") plus a question marker ("အထိ" / "ရတာလား"),
+    # or a bare duration word with no buy words ("အကြွေးတလ").
+    # A buy-on-credit message ("အကြွေးနဲ့ ၁ လယူမယ်") still uses
+    # it as the plan — it carries buy words, so it is not a
+    # question. And "အကြွေး ၃ လရလား" is a plan question too
+    # (3 months is a plan length, not a credit period), so "၂ လ" /
+    # "၃ လ" are deliberately NOT duration words here.
+    _credit_word = has(t, "အကြွေး", "credit")
+    _duration_word = has(t, "တလ", "တစ်လ", "1 လ", "၁ လ",
+                         "1လ", "၁လ", "ဘယ်နှရက်", "ဘယ်နှစ်ရက်",
+                         "ဘယ်လောက်ကြာ")
+    _duration_q = has(t, "အထိ", "ရတာလား", "ရလား", "ရတာလဲ",
+                      "ရမလဲ", "ရလဲ")
+    _buy_words = has(t, "ယူမယ်", "ဝယ်မယ်", "ဝယ်ချင်တယ်",
+                     "လိုချင်တယ်", "ယူပါ", "ယူပါမယ်", "ထပ်ဝယ်",
+                     "ထုတ်ပေး", "ယူချင်တယ်")
+    if _credit_word and ((_duration_word and _duration_q)
+                         or (_duration_word and not _buy_words)):
+        out.add("credit_duration")
+    # Late-payment promise (v1.2.14, live 2026-12-04 01:42: a
+    # credit buyer said "လကုန်မှပေးမယ်" and the bot answered
+    # "ရပါတယ်နော်" — month-end is NEVER acceptable, credit is
+    # 3 days max. Needs BOTH a late date and a pay word, so a
+    # plain "လကုန်" (month-end, no payment) or a tomorrow promise
+    # ("မနက်ဖြန် ပေးမယ်" — within 3 days) never fires this.
+    _late_date = has(t, "လကုန်", "လဆုံး", "နောက်လ", "နောက်တစ်လ",
+                     "month-end", "month end", "end of month",
+                     "next month", "later")
+    _pay_word = has(t, "ပေးမယ်", "ပေးပါ့မယ်", "လွှဲမယ်",
+                    "လွှဲပါ့မယ်", "ပေးမည်", "လွှဲမည်",
+                    "ပေးတော့မယ်", "လွှဲတော့မယ်", "ပေး", "လွှဲ",
+                    "pay", "will pay")
+    if _late_date and _pay_word:
+        out.add("late_pay")
     if has(t, "နောက်ကျ", "နောက်ကျတယ်", "စိတ်ပျက်", "မပြန်ဘူး",
            "မဖတ်ဘူး", "မဖြေဘူး", "စောင့်နေရ", "လီး", "လိုးမ",
            "အဆင်မပြေ"):
@@ -1520,13 +1561,40 @@ def thank_you(form, server, months, named, old_slip=False):
     return "\n\n".join(blocks)
 
 
-def credit_thank_you(form, server, months, named, price):
+CREDIT_DAYS = 3
+
+
+def credit_deadline_str(ctx):
+    """The payment deadline (dd/mm/yyyy) of the buyer's oldest
+    unpaid credit entry, or None when there is none — the late-pay
+    reply names the date when it is known, else the 3-day rule."""
+    unpaid = (ctx or {}).get("unpaid_credit") or []
+    days = [e.get("day3_ms") for e in unpaid if e.get("day3_ms")]
+    if not days:
+        return None
+    try:
+        return fmt_date_mm(datetime.datetime.fromtimestamp(
+            min(days) / 1000, tz=MM))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def credit_thank_you(form, server, months, named, price,
+                     deadline_dt=None):
     f = form_of(form)
     head = f"{f} ရေ၊" if f else ""
+    # (v1.2.14) The deadline IS the message. Credit is CREDIT_DAYS
+    # max — the old line ("အဆင်ပြေတဲ့အချိန်မှ လွှဲပေးပါ") let a
+    # buyer promise month-end (live 2026-12-04 01:42). The date is
+    # the same day3 the credit tracker enforces (issue + 3 days);
+    # callers pass it in, and the fallback computes it the same way.
+    deadline_dt = deadline_dt or (now_mm() + datetime.timedelta(
+        days=CREDIT_DAYS))
     blocks = [b for b in (head,) if b]
     blocks.append(f"အပေါ်က {server} {months} လ ကီးလေးက အကြွေးနဲ့ "
                   f"ပေးထားပါတယ်ဗျ 😊")
-    blocks.append(f"{price:,} ကျပ်လေး အဆင်ပြေတဲ့အချိန်မှ "
+    blocks.append(f"{price:,} ကျပ်လေး ၃ ရက်အတွင်း "
+                  f"({fmt_date_mm(deadline_dt)} နောက်ဆုံးထား) "
                   f"လွှဲပေးပါဗျ၊ လွှဲပြီးရင် slip လေး ပို့ပေးနော် 🙏")
     blocks.append(pick("ကီးလေး သုံးလို့ အဆင်ပြေရဲ့လားဗျ။ တစ်ခုခုအဆင်မပြေရင် "
                        "ပြောပေးနော်၊ အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်ဗျ။",
@@ -1898,6 +1966,44 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("ask_server",
                 [f"{head}၊ ငွေလွှဲပြီးပြီဆိုတာ သိပါပြီဗျ ✅ ဘယ်ဆာဗာ "
                  f"ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။"], None)
+    if "late_pay" in intents:
+        # (v1.2.14, live 2026-12-04 01:42) A late payment date is
+        # NEVER accepted — credit is 3 days max. The old
+        # pay_promise reply ("ရပါတယ်နော်") accepted month-end.
+        # Name the deadline when the buyer's credit entry is
+        # known, else the 3-day rule. Checked before debt_ask /
+        # credit / payment_methods / pay_promise, so no other
+        # branch can accept the date or start a sale from it.
+        deadline = credit_deadline_str(ctx)
+        if deadline:
+            line = (f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 အဲ့လောက်နောက်ကျမှ"
+                    f"ဆိုရင် မရဘူးနော် — အကြွေးက ၃ ရက်အထိပဲ "
+                    f"ပေးပါတယ်ဗျ။\n\n{deadline} နောက်ဆုံးထားပြီး "
+                    f"လွှဲပေးပါဗျ၊ လွှဲပြီးရင် slip လေး ပို့ပေးနော်။ "
+                    f"၃ ရက်ပြည့်လို့ မလွှဲသေးရင် ကီးလေး "
+                    f"ပိတ်သွားမှာပါဗျ။")
+        else:
+            line = (f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 အဲ့လောက်နောက်ကျမှ"
+                    f"ဆိုရင် မရဘူးနော် — အကြွေးက ၃ ရက်အထိပဲ "
+                    f"ပေးပါတယ်ဗျ။\n\nကီးရတဲ့နေ့ကနေ ၃ ရက်အတွင်း "
+                    f"လွှဲပေးပါဗျ၊ လွှဲပြီးရင် slip လေး ပို့ပေးနော်။ "
+                    f"၃ ရက်ပြည့်လို့ မလွှဲသေးရင် ကီးလေး "
+                    f"ပိတ်သွားမှာပါဗျ။")
+        return ("reply_only", [line], None)
+    if "credit_duration" in intents:
+        # (v1.2.14, live 2026-12-04 01:42) "အကြွေးတလအထိရတာလား"
+        # asks how long credit lasts — answer the policy plainly.
+        # Never a sale, never server buttons: this is a question,
+        # and the "တလ" in it is the duration asked about, not a
+        # 1-month plan. Checked before debt_ask / credit, so the
+        # credit branch can never turn it into "1 လ ယူမယ်နော်".
+        return ("reply_only",
+                [f"{head}၊ အကြွေးက ၃ ရက်အထိပဲ ပေးပါတယ်ဗျ 😊\n\n"
+                 f"ကီးရတဲ့နေ့ကနေ ၃ ရက်အတွင်း ငွေလွှဲပေးရပါမယ်ဗျ — "
+                 f"၁ ရက်မြောက်နေ့နဲ့ ၂ ရက်မြောက်နေ့မှာ သတိပေးပါမယ်၊ "
+                 f"၃ ရက်ပြည့်လို့ မလွှဲသေးရင် ကီးလေး ပိတ်သွားမှာပါဗျ။\n\n"
+                 f"တစ်လအထိ အကြွေးမပေးပါဘူးနော် 🙏"],
+                None)
     if "debt_ask" in intents:
         # "အကြွေးဘယ်နှစ်ကီးပေးရမလဲ" (SBH II) — an itemised debt list,
         # never a new credit key. The debt total is what the customer
