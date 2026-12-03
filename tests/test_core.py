@@ -415,7 +415,7 @@ class TestFreshPlan111(unittest.TestCase):
         action, replies, _ = core.decide(
             cust, {"unknown"}, None, None, None, {})
         self.assertEqual(action, "reply_only")
-        self.assertIn("ဝယ်ချင်တာလား", replies[0])
+        self.assertIn("ဝယ်မလား", replies[0])
         self.assertNotIn("ဘယ်နှစ်လယူမလဲ", replies[0])
         self.assertNotIn("slip လေး ပို့ပေးနော်", replies[0])
 
@@ -870,28 +870,153 @@ class TestDecideV12(unittest.TestCase):
         self.assertIn("https://www.facebook.com/1219321591257081", text)
         self.assertIn("KHP CUS GROUP", text)
 
-    def test_unknown_fallback_varies(self):
-        cust = {"name": "Test", "form": None, "fallback_count": 0}
-        _a, r1, _p = core.decide(cust, {"unknown"}, None, None, None, {})
-        _a, r2, _p = core.decide(cust, {"unknown"}, None, None, None, {})
-        self.assertNotEqual(r1[0], r2[0])
-        for r in (r1[0], r2[0]):
-            self.assertNotIn("slip လေး ပို့ပေးနော်", r)
-            self.assertNotIn("စစ်နေတုန်း", r)
-            self.assertNotIn("ဘယ်နှစ်လယူမလဲ", r)
+    def test_unknown_fallback_exact_wording(self):
+        # v1.2.4 (user 2026-12-03 18:30, live test "ထမ"): the
+        # rotating fallback is replaced by the user's exact wording.
+        # No form -> dictated "အစ်ကို/အစ်မ" verbatim; repeated
+        # gibberish gets the SAME reply (no rotation). Never the
+        # slip nudge, never the checking line, never the
+        # months/server interrogation.
+        exact = ("ဟုတ် အစ်ကို/အစ်မ ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
+                 "ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
+                 "တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
+                 "မေးလို့ရပါတယ်ခင်ဗျ။")
+        cust = {"name": "Test", "form": None}
+        self.assertEqual(core.classify("ထမ"), {"unknown"})
+        _a, r1, _p = core.decide(cust, {"unknown"}, None, None, None,
+                                 {})
+        _a, r2, _p = core.decide(cust, {"unknown"}, None, None, None,
+                                 {})
+        self.assertEqual(r1[0], exact)
+        self.assertEqual(r2[0], exact)
+        self.assertNotIn("slip လေး ပို့ပေးနော်", r1[0])
+        self.assertNotIn("စစ်နေတုန်း", r1[0])
+        self.assertNotIn("ဘယ်နှစ်လယူမလဲ", r1[0])
+
+    def test_unknown_fallback_uses_known_form(self):
+        # form ko/ma -> that address instead of "အစ်ကို/အစ်မ".
+        exact_ko = ("ဟုတ် အစ်ကို ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
+                    "ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
+                    "တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
+                    "မေးလို့ရပါတယ်ခင်ဗျ။")
+        exact_ma = exact_ko.replace("အစ်ကို", "အစ်မ")
+        _a, r, _p = core.decide({"name": "T", "form": "ko"},
+                                {"unknown"}, None, None, None, {})
+        self.assertEqual(r[0], exact_ko)
+        _a, r, _p = core.decide({"name": "T", "form": "ma"},
+                                {"unknown"}, None, None, None, {})
+        self.assertEqual(r[0], exact_ma)
 
     def test_unknown_with_stored_plan_never_declares(self):
         # v1.2.1: the old behaviour declared the stored plan here
         # ("1 လ (SG) ယူမယ်နော် — slip လေး ပို့ပေးပါဗျ") on ANY
         # unknown message while a slip was awaited — including a
         # plain "တာတာပါ" (bye) after failed /ok attempts. A stored
-        # plan is never declared: the rotating fallback answers.
+        # plan is never declared: the fixed fallback answers.
         cust = {"name": "Test", "form": None}
         action, replies, _p = core.decide(
             cust, {"unknown"}, 1, "SG", None, {"awaiting_slip": True})
         self.assertEqual(action, "reply_only")
         self.assertNotIn("1 လ (SG)", replies[0])
         self.assertNotIn("slip လေး ပို့ပေးပါဗျ", replies[0])
+
+
+class TestV124(unittest.TestCase):
+    """v1.2.4 (user 2026-12-03 18:28–18:35, live tests): greeting
+    introduction, exact unknown wording, "ဝယ်မယ်" buy intent
+    (incl. virama typing), Tazaungdaing removal, "thank you" ack."""
+
+    def _decide(self, intents, ctx=None, cust=None):
+        cust = cust or {"name": "Test", "form": None}
+        return core.decide(cust, intents, None, None, None, ctx or {})
+
+    # ---- 1. greeting introduction -------------------------------
+    def test_greeting_variants_get_intro(self):
+        for t in ("hi", "hello", "မင်္ဂလာပါ", "ဟိုင်း"):
+            self.assertEqual(core.classify(t), {"greeting"}, t)
+            _a, replies, _p = self._decide({"greeting"})
+            self.assertEqual(len(replies), 1, t)
+            r = replies[0]
+            self.assertIn("KHP - 25 BOT", r, t)
+            self.assertIn("SG", r, t)
+            self.assertIn("JP", r, t)
+            self.assertIn("TH", r, t)
+            self.assertIn("၄,၀၀၀", r, t)
+            self.assertIn("၇,၀၀၀", r, t)
+            self.assertIn("၁၀,၀၀၀", r, t)
+            self.assertIn("အစမ်းကီး", r, t)
+            self.assertNotIn("ss://", r, t)
+            self.assertNotIn("တစ်ခုခု လိုရင် ပြောပေးပါနော်", r, t)
+
+    def test_greeting_intro_for_key_holder_too(self):
+        # The live test came from a key-holder (owner) — the intro
+        # replaces the old generic line there as well.
+        action, replies, _p = self._decide(
+            {"greeting"}, {"has_key": True})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("KHP - 25 BOT", replies[0])
+        for srv in ("SG", "JP", "TH"):
+            self.assertIn(srv, replies[0])
+
+    # ---- 3. "ဝယ်မယ်" buy intent --------------------------------
+    def test_buy_words_start_buy_flow(self):
+        # Mirror of the manual loop's buy list (tg_sales.py).
+        words = ("ဝယ်မယ်", "ဝယ်ချင်တယ်", "ယူမယ်", "ယူပါမယ်",
+                 "ယူပါ", "လိုချင်တယ်", "buy", "ဝယ်လို့ရ", "ဝယ်မို့",
+                 "ဝယ်ချင်လို့", "ထပ်ဝယ်")
+        for w in words:
+            self.assertIn("buy", core.classify(w), w)
+            action, replies, _p = self._decide({"buy"})
+            self.assertEqual(action, "ask_months", w)
+            self.assertIn("၄,၀၀၀", replies[0], w)
+
+    def test_buy_word_virama_typing(self):
+        # Live bug 2026-12-03 18:30: "ဝယ်မယ်" typed with U+1039
+        # VIRAMA (keyboards produce it for final killers) got the
+        # unknown fallback. It must start the buy flow.
+        virama = ("ဝယ်".replace("\u103a", "\u1039")
+                  + "မယ်".replace("\u103a", "\u1039"))
+        self.assertIn("buy", core.classify(virama))
+        action, _r, _p = self._decide({"buy"})
+        self.assertEqual(action, "ask_months")
+
+    def test_virama_stack_still_matches(self):
+        # Canonicalization must not break real stacks: "မင်္ဂလာ"
+        # (virama stack) still greets, however it was typed.
+        virama = "မင်္ဂလာပါ".replace("\u103a", "\u1039")
+        self.assertEqual(core.classify("မင်္ဂလာပါ"), {"greeting"})
+        self.assertEqual(core.classify(virama), {"greeting"})
+
+    def test_server_unavailable_still_works(self):
+        # Canonicalization must not break the v1.2.3 US/Korea answer.
+        self.assertIn("server_unavailable", core.classify("korea"))
+        self.assertIn("server_unavailable", core.classify("US"))
+
+    def test_latin_name_not_ai_question(self):
+        # v1.2.4 regression: the " ai" keyword (leading space is
+        # meaningful) must not match inside a Latin name like
+        # "NawWai" — that broke the key-name flow in test_flow.
+        self.assertEqual(core.classify("NawWai"), {"unknown"})
+        self.assertIn("ai_question", core.classify("ai လား"))
+
+    # ---- 4. Tazaungdaing removal --------------------------------
+    def test_thank_you_has_no_tazaungdaing(self):
+        old = core.thank_you(None, "SG", 3, "3_3_2027",
+                             old_slip=True)
+        fresh = core.thank_you(None, "SG", 3, "3_3_2027")
+        self.assertNotIn("တန်ဆောင်တိုင်", old)
+        self.assertNotIn("တန်ဆောင်တိုင်", fresh)
+        self.assertIn("စောင့်နေရတာ တောင်းပန်ပါတယ်နော်", old)
+        self.assertNotIn("စောင့်နေရတာ", fresh)
+
+    # ---- 5. "thank you" ack --------------------------------------
+    def test_ack_words_get_warm_reply(self):
+        for t in ("thank you.", "thank you", "thank you!", "thanks",
+                  "ကျေးဇူးပါ", "thanks!", "ok."):
+            self.assertIn("ack", core.classify(t), t)
+            action, replies, _p = self._decide({"ack"})
+            self.assertEqual(action, "reply_only", t)
+            self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", replies[0], t)
 
 
 class TestSanitizeV12(unittest.TestCase):

@@ -1093,12 +1093,15 @@ class TestGibberishV12(FlowTestCase):
     the months/server interrogation."""
 
     def test_gibberish_fresh_gets_varied_fallback(self):
+        # v1.2.4 (user 2026-12-03 18:30, live test "ထမ"): the
+        # rotating fallback is replaced by the user's exact wording
+        # — gibberish gets the SAME reply every time.
         self._text("Jjg")
         first = self._customer_texts()[-1]
-        self.assertIn("ဝယ်ချင်တာလား", first)
+        self.assertIn("ဝယ်မလား", first)
         self._text("okhff")
         second = self._customer_texts()[-1]
-        self.assertNotEqual(second, first)
+        self.assertEqual(second, first)
         for t in (first, second):
             self.assertNotIn("slip လေး ပို့ပေးနော်", t)
             self.assertNotIn("စစ်နေတုန်း", t)
@@ -1181,7 +1184,7 @@ class TestGibberishV12(FlowTestCase):
     def test_xnxx_fresh_gets_fallback(self):
         self._text("xnxx")
         reply = self._customer_texts()[-1]
-        self.assertIn("ဝယ်ချင်တာလား", reply)
+        self.assertIn("ဝယ်မလား", reply)
         self.assertNotIn("slip လေး ပို့ပေးနော်", reply)
 
 

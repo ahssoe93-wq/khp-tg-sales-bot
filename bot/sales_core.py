@@ -650,13 +650,31 @@ def looks_like_slip(ocr):
 
 
 # ---------------------------------------------------------------- intent
+def _canon(s):
+    """NFC + virama→asat for a keyword literal. No strip — a
+    leading space in " ai" is meaningful: it must not match
+    inside "NawWai" (regression caught by test_name_question
+    when the first v1.2.4 attempt stripped it)."""
+    return unicodedata.normalize("NFC", s or "").replace("\u1039", "\u103a")
+
+
 def norm(text):
-    return unicodedata.normalize("NFC", text or "").strip()
+    # Killer canonicalization (v1.2.4, user 2026-12-03 18:30: "ဝယ်မယ်"
+    # typed with U+1039 VIRAMA got the unknown fallback — keyboards
+    # produce VIRAMA where Unicode wants ASAT (U+103A) for final
+    # killers like "ယ်" / "မ်", and a killer VIRAMA can sit before
+    # the next syllable's consonant ("ဝယ်မယ်"), so no local rule
+    # can tell it from a real stack. Canonicalize VIRAMA to ASAT
+    # for matching, and normalize keyword literals the same way
+    # (see has()): stacks ("မင်္ဂလာ", "အိန္ဒိယ") canonicalize
+    # identically on both sides, so they still match. norm()
+    # feeds matching only — the original text is displayed.
+    return _canon(text).strip()
 
 
 def has(text, *words):
     t = norm(text)
-    return any(w in t for w in words)
+    return any(_canon(w) in t for w in words)
 
 
 def detect_server_latest(text):
@@ -726,7 +744,10 @@ def detect_server(text):
     return None
 
 
-_UNAVAILABLE_SERVERS = {
+# Keys are normalized (see norm()): a virama stack in a key ("အင်္ဂလန်",
+# "အိန္ဒိယ") must match its canonicalized input token. Values are
+# display names and stay as written.
+_UNAVAILABLE_SERVERS = {norm(k): v for k, v in {
     "korea": "ကိုရီးယား", "korean": "ကိုရီးယား", "ကိုရီးယား": "ကိုရီးယား",
     "usa": "အမေရိက", "america": "အမေရိက", "အမေရိက": "အမေရိက",
     "us": "အမေရိက",
@@ -736,7 +757,7 @@ _UNAVAILABLE_SERVERS = {
     "australia": "သြစတြေးလျ", "သြစတြေးလျ": "သြစတြေးလျ",
     "germany": "ဂျာမနီ", "ဂျာမနီ": "ဂျာမနီ",
     "canada": "ကနေဒါ", "ကနေဒါ": "ကနေဒါ",
-    "russia": "ရုရှား", "ရုရှား": "ရုရှား"}
+    "russia": "ရုရှား", "ရုရှား": "ရုရှား"}.items()}
 
 
 def detect_unavailable_server(text):
@@ -967,13 +988,18 @@ def classify(text, has_photo=False):
         out.add("already_told")
     if has(t, "မင်္ဂလာပါ", "hello", "hi", "ဟိုင်း"):
         out.add("greeting")
+    # Acknowledgment (v1.2.4, user 2026-12-03 18:35, live test:
+    # "thank you." got the unknown fallback — "thank you" was not
+    # in the list and the trailing period broke the exact match.
+    # Trailing punctuation is stripped, so "thank you." / "thanks!"
+    # / "ဟုတ်ကဲ့ပါ။" all count. Mirrors the manual loop's ack list.)
     ack_words = ("hok", "ok", "okay", "yes", "yeah", "yep", "ဟုတ်",
                  "ဟုတ်ကဲ့", "ဟုတ်တယ်", "အိုကေ", "u pp bya",
-                 "thanks", "thank", "ကျေးဇူး", "ကျေးဇူးပါ",
+                 "thanks", "thank", "thank you", "ကျေးဇူး", "ကျေးဇူးပါ",
                  "👍", "🙏", "😊", "ok ပါ", "ဟုတ်ကဲ့ပါ", "ဟုတ်ကဲ့ဗျ",
                  "ဟုတ္ကဲ့")
-    lines = [ln.strip().lower() for ln in norm(text).split("\n")
-             if ln.strip()]
+    lines = [ln.strip().lower().strip(".,!?…။၊")
+             for ln in norm(text).split("\n") if ln.strip()]
     if lines and all(ln in ack_words for ln in lines):
         out.add("ack")
     return out or {"unknown"}
@@ -1002,6 +1028,24 @@ def price_short():
     return ("၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
             "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
             "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။")
+
+
+# Greeting introduction (v1.2.4, user 2026-12-03 18:28, live test:
+# a bare "hi" got only "ရပါတယ်ဗျ 😊 တစ်ခုခု လိုရင် ပြောပေးပါနော်။"
+# — no introduction at all. His order: "hi လာရင် မိတ်ဆက်ကို
+# ကောင်းကောင်းပြောရမယ်လေ"). Every greeting gets this ONE message:
+# who the bot is, what it sells, the three servers, the prices,
+# trial keys, and what to do next. No trial-key links — /start
+# already shows them.
+GREETING_INTRO = (
+    "မင်္ဂလာပါဗျ 😊 ကျွန်တော် KHP - 25 BOT ပါဗျ — Outline VPN "
+    "ကီးလေးတွေ ရောင်းပေးပါတယ်ဗျ။\n\n"
+    "SG 🇸🇬 / JP 🇯🇵 / TH 🇹🇭 ၃ ခုရှိပါတယ်ဗျ။\n"
+    "၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
+    "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
+    "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။\n\n"
+    "အစမ်းကီးလေးလည်း အရင် စမ်းကြည့်လို့ရပါတယ်ဗျ 😊 "
+    "ဝယ်ချင်ရင် 'ကီးဝယ်ချင်လို့' လို့ ပြောပေးပါနော်။")
 
 
 # How-to for a FIRST-TIME buyer (SBH II pattern: the key goes alone,
@@ -1033,9 +1077,11 @@ def pick(*variants):
 def thank_you(form, server, months, named, old_slip=False):
     f = form_of(form)
     head = f"{f} ရေ၊" if f else ""
-    apology = ("စောင့်နေရတာ တောင်းပန်ပါတယ်နော် 🙏\n\n"
-               "တန်ဆောင်တိုင် အလှူပွဲတွေနဲ့ အလုပ်ရှုပ်သွားလို့ "
-               "အခုမှ ပြန်ဖြေပေးရတာပါ။" if old_slip else "")
+    # Plain delay apology only (v1.2.4, user 2026-12-03 18:34: the
+    # Tazaungdaing festival excuse was removed — it ended about
+    # 2 weeks ago. No reason is invented.)
+    apology = ("စောင့်နေရတာ တောင်းပန်ပါတယ်နော် 🙏"
+               if old_slip else "")
     blocks = [b for b in (head, apology) if b]
     blocks.append(f"အပေါ်က {server} ကီးလေးက {months} လ အပြည့် "
                   f"({named} အထိ) ပေးထားပါတယ်နော်။")
@@ -1683,11 +1729,12 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if intents == {"unknown"} and not ctx.get("text_months") \
             and not ctx.get("text_server") and not ctx.get("plan_fresh"):
         # Gibberish / unparseable (user 2026-12-03 04:36: "Jjg",
-        # "okhff", "ငါမျိုး", "တတပြီ"): a short natural fallback,
-        # varied by ROTATION (never the same template twice in a
-        # row) — never the slip nudge, never the checking line,
-        # never the months/server interrogation. If a plan is in
-        # progress, one line steering back to the missing piece.
+        # "okhff", "ငါမျိုး", "တတပြီ"): the user's exact fallback
+        # wording (v1.2.4, user 2026-12-03 18:30, live test "ထမ"
+        # — the old rotating variants are gone) — never the slip
+        # nudge, never the checking line, never the months/server
+        # interrogation. If a plan is in progress, one line steering
+        # back to the missing piece.
         # (Guard: a bare plan answer — "SG" / "3" — also classifies
         # as unknown, but it IS the plan piece; a name answer sets
         # plan_fresh and completes the plan too. Both must fall
@@ -1697,7 +1744,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # unknown message while a slip was awaited — including a
         # plain "တာတာပါ" (bye) after a failed /ok. A stored plan is
         # never declared. Fall through to the expecting nudges /
-        # rotating fallback below, which steer back without
+        # fixed fallback below, which steer back without
         # declaring.)
         if ctx.get("expecting") == "server":
             return ("reply_only",
@@ -1707,18 +1754,17 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
             return ("reply_only",
                     [f"{head}၊ ဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ 😊"],
                     None)
-        n = customer.get("fallback_count", 0)
-        customer["fallback_count"] = n + 1
-        variants = [
-            f"{head}၊ ဟမ်၊ သေချာ မကြားလိုက်ဘူးဗျ 😅 ကီးလေး ဝယ်ချင်တာလား၊ "
-            f"အစမ်းကီးလေး စမ်းကြည့်ချင်တာလား — ပြောပေးနော်။",
-            f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 ပြောတာ သေချာ မရှင်းလိုက်ဘူး — "
-            f"ကီးဝယ်ချင်ရင် 'ကီးဝယ်ချင်လို့' လို့ ရေးပေးနော်၊ အစမ်းသုံးချင်ရင် "
-            f"'အစမ်းကီး' လို့ ပြောပေးပါဗျ။",
-            f"{head}၊ အော်၊ နားမလည်လိုက်ဘူးဗျ 😊 ကီးလေး ဝယ်မလား၊ "
-            f"စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် သိချင်တာလေး မေးမလား — "
-            f"ပြောပြပေးပါဗျ။"]
-        return ("reply_only", [variants[n % len(variants)]], None)
+        # (v1.2.4, user 2026-12-03 18:30, live test "ထမ": the
+        # rotating fallback is replaced by the user's exact wording.
+        # form ko/ma -> that address; no form -> the dictated
+        # "အစ်ကို/အစ်မ" verbatim.)
+        addr = f if f else "အစ်ကို/အစ်မ"
+        return ("reply_only",
+                [f"ဟုတ် {addr} ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
+                 f"ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
+                 f"တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
+                 f"မေးလို့ရပါတယ်ခင်ဗျ။"],
+                None)
     if intents in ({"unknown"}, {"ack"}):
         if fresh_months and not fresh_server:
             return ("ask_server",
@@ -1741,18 +1787,16 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if "ack" in intents:
         return ("reply_only",
                 [pick(f"{head}၊ ဟုတ်ကဲ့ဗျ 😊", f"{head}၊ ဟုတ်ကဲ့ပါ 😊", f"{head}၊ ရပါတယ်ဗျ 😊")], None)
-    # greeting / "Hi" poke -> short follow-up. Pure "unknown" must
-    # ALWAYS get a reply, never silently skipped.
+    # greeting / "Hi" poke -> proper introduction (v1.2.4, user
+    # 2026-12-03 18:28: "hi လာရင် မိတ်ဆက်ကို ကောင်းကောင်းပြောရမယ်").
+    # A bare "hi" used to get only a generic ack ("ရပါတယ်ဗျ 😊
+    # တစ်ခုခု လိုရင် ပြောပေးပါနော်။") — now every greeting gets the
+    # intro, key-holder or not. Pure "unknown" must ALWAYS get a
+    # reply, never silently skipped.
     if "greeting" in intents:
         if ctx.get("has_key"):
-            return ("reply_only",
-                    [pick(f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 တစ်ခုခု လိုအပ်ရင် ပြောပေးပါနော်။",
-                          f"{head}၊ ဟုတ်ကဲ့ပါ 😊 လိုအပ်တာ ရှိရင် ပြောပေးနော်။",
-                          f"{head}၊ ရပါတယ်ဗျ 😊 တစ်ခုခု လိုရင် ပြောပေးပါနော်။")], None)
-        return ("follow_up",
-                [pick(f"{head}၊ ဘယ်ဆာဗာလေး ဝယ်မလဲ၊ စမ်းပြီးလားဗျ 😊",
-                      f"{head}၊ အစမ်းကီး စမ်းပြီးပြီလား — ဘယ်ဆာဗာ ယူမလဲနော် 😊",
-                      f"{head}၊ ဘယ်ဆာဗာလေး ဝယ်မလဲနော် 😊 စမ်းပြီးရင် ပြောပေးပါဗျ")], None)
+            return ("reply_only", [GREETING_INTRO], None)
+        return ("follow_up", [GREETING_INTRO], None)
     if ctx.get("has_key"):
         return ("reply_only",
                 [pick(f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 တစ်ခုခု လိုအပ်ရင် ပြောပေးပါနော်။",
