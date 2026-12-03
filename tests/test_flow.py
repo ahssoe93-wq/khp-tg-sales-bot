@@ -1130,6 +1130,54 @@ class TestGibberishV12(FlowTestCase):
         self.assertIn("မရှိပါဘူးဗျ", reply)
         self.assertNotIn("slip လေး ပို့ပေးနော်", reply)
 
+    def test_us_gets_server_only_answer(self):
+        # v1.2.3 (live test 2026-12-03 05:57): a bare "US" got the
+        # generic fallback; user 2026-12-03 05:59 — SG/JP/TH ပဲရတယ်.
+        self._text("US")
+        reply = self._customer_texts()[-1]
+        self.assertIn("SG / JP / TH", reply)
+        self.assertIn("မရှိပါဘူးဗျ", reply)
+        self.assertIn("အမေရိက", reply)
+
+    def test_referral_gets_thank_you(self):
+        # v1.2.3 (live test 2026-12-03 05:56).
+        self._text("သူငယ်ချင်းတွေကို လမ်းညွှန်ပေးလိုက်ပါမယ်")
+        reply = self._customer_texts()[-1]
+        self.assertIn("ကျေးဇူးတင်ပါတယ်", reply)
+        self.assertNotIn("ဝယ်ချင်တာလား", reply)
+
+    def test_already_told_gets_repeat_ask(self):
+        # v1.2.3 (Koko Aung 2026-12-01 23:08).
+        self._text("ပြောထားတယ်လေ")
+        reply = self._customer_texts()[-1]
+        self.assertIn("ပြန်ပြောပေး", reply)
+        self.assertNotIn("slip လေး", reply)
+
+    def test_renew_flow_asks_months_server_slip(self):
+        # v1.2.3 (Gloria 2026-12-02): renewal mirrors the buy flow.
+        # (ask_months / ask_server also send a keyboard prompt after
+        # the reply, so check across all sent texts, not just last.)
+        self._text("သက်တမ်းထပ်တိုးချင်လို့ပါ")
+        self.assertTrue(any("တိုးမလဲ" in t
+                            for t in self._customer_texts()))
+        self._text("3")
+        self.assertTrue(any("SG" in t for t in self._customer_texts()))
+        self._text("SG")
+        reply = self._customer_texts()[-1]
+        self.assertIn("slip လေး", reply)
+
+    def test_app_ask_flow(self):
+        # v1.2.3 (Kk Kk 2026-12-02).
+        self._text("ဘယ် app နဲ့ သုံးရမလဲ")
+        reply = self._customer_texts()[-1]
+        self.assertIn("Outline VPN", reply)
+
+    def test_same_code_ask_flow(self):
+        # v1.2.3 (H Mk 2026-12-03 05:00).
+        self._text("Code က အဲ့ code ပဲဆက်သုံးရမှာလား")
+        reply = self._customer_texts()[-1]
+        self.assertIn("code အသစ်", reply)
+
     def test_xnxx_fresh_gets_fallback(self):
         self._text("xnxx")
         reply = self._customer_texts()[-1]

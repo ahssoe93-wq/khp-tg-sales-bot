@@ -729,6 +729,7 @@ def detect_server(text):
 _UNAVAILABLE_SERVERS = {
     "korea": "ကိုရီးယား", "korean": "ကိုရီးယား", "ကိုရီးယား": "ကိုရီးယား",
     "usa": "အမေရိက", "america": "အမေရိက", "အမေရိက": "အမေရိက",
+    "us": "အမေရိက",
     "uk": "အင်္ဂလန်", "england": "အင်္ဂလန်", "အင်္ဂလန်": "အင်္ဂလန်",
     "vietnam": "ဗီယက်နမ်", "ဗီယက်နမ်": "ဗီယက်နမ်",
     "india": "အိန္ဒိယ", "အိန္ဒိယ": "အိန္ဒိယ",
@@ -810,6 +811,12 @@ def classify(text, has_photo=False):
         out.add("blessing")
     if has(t, "good night", "အိပ်ပြီ", "အိပ်တော့မယ်"):
         out.add("goodnight")
+    # A referral (v1.2.3, live test 2026-12-03 05:56:
+    # "သူငယ်ချင်းတွေကို လမ်းညွှန်ပေးလိုက်ပါမယ်" got the generic
+    # buy/trial menu instead of a thank-you). A referral is a
+    # thank-you, never the menu.
+    if has(t, "လမ်းညွှန်", "ညွှန်ပေး", "ညွှန်ပြ", "recommend", "refer"):
+        out.add("referral")
     # Key change / swap — a plain "change my key" request goes straight
     # to the swap flow after the ownership check (user order 2026-12-03).
     if has(t, "ကီးချိန်း", "ကီးချိန်းချင်တယ်", "ကီးလဲပေး", "ကီးလဲ",
@@ -817,11 +824,23 @@ def classify(text, has_photo=False):
         out.add("change_key")
     if has(t, "လဲပေး", "ချိန်းပေး", "swap", "ပြောင်းပေး", "အစားထိုး"):
         out.add("swap_ask")
+    # Renewal / extension (v1.2.3, Gloria 2026-12-02:
+    # "သက်တမ်းထပ်တိုးချင်လို့ပါ" got the unknown fallback). A
+    # renewal is a fresh key under the same name, so decide() mirrors
+    # the buy flow with renewal wording.
+    if has(t, "သက်တမ်းတိုး", "ထပ်တိုး", "renew", "extend"):
+        out.add("renew")
     if has(t, "လက်ဆောင်", "gift", "အလကား"):
         out.add("gift")
     if has(t, "GB စစ်", "GBစစ်", "gb စစ်", "ဘယ် GB", "check gb",
            "gb ကျန်"):
         out.add("gb_check")
+    # "Do I keep using the same code?" (v1.2.3, H Mk 2026-12-03
+    # 05:00: "Code က အဲ့ code ပဲဆက်သုံးရမှာလား" got the unknown
+    # fallback). A bought key is a NEW code — say so plainly.
+    if has(t, "code ပဲဆက်သုံး", "code ပဲသုံး", "အဲ့ code ပဲ",
+           "same code", "code အတူတူ"):
+        out.add("same_code_ask")
     if has(t, "မရောက်", "မရသေး", "မပို့သေး", "မပေးသေး", "ရသေးဘူး"):
         out.add("key_not_received")
     if has(t, "မချိတ်", "ချိတ်မရ", "သုံးမရ", "လိုင်းမကောင်း",
@@ -876,6 +895,12 @@ def classify(text, has_photo=False):
     if has(t, "ဘယ်လိုသုံး", "သုံးနည်း", "ဘယ်လိုချိတ်",
            "ဘယ်လိုစသုံး"):
         out.add("how_to_use")
+    # Which APP to use (v1.2.3, Kk Kk 2026-12-02: "ဘယ် app နဲ့
+    # သုံးရမလဲ" got the unknown fallback). Different from
+    # how_to_use ("ဘယ်လိုသုံး" = how) — this asks WHICH app.
+    if has(t, "ဘယ် app", "app ဘယ်ဟာ", "app ဘာသုံး", "what app",
+           "which app"):
+        out.add("app_ask")
     # "GB လိုလား" — do I need GB / what is GB (v1.2, user 2026-12-03
     # 04:36). NOT gb_check (that one asks how much GB is LEFT).
     if has(t, "gb လိုလား", "gb လိုတယ်", "gb က ဘာလဲ", "gb ဘာလဲ",
@@ -934,6 +959,12 @@ def classify(text, has_photo=False):
     if has(t, "ဘာတွေလဲ", "ဘာလဲကွာ", "ဘာလဲ", "ဘာတုန်း",
            "ဘာဖြစ်တာလဲ"):
         out.add("confused")
+    # "I already told you" (v1.2.3, Koko Aung 2026-12-01 23:08:
+    # "ပြောထားတယ်လေ" got the unknown fallback, which asked about
+    # buying as if nothing had been said). Apologise briefly and ask
+    # them to repeat it — never the buy menu, never a slip nudge.
+    if has(t, "ပြောထားတယ်", "ပြောပြီးသား", "ပြောထားပါ", "ပြောပြီးပြီ"):
+        out.add("already_told")
     if has(t, "မင်္ဂလာပါ", "hello", "hi", "ဟိုင်း"):
         out.add("greeting")
     ack_words = ("hok", "ok", "okay", "yes", "yeah", "yep", "ဟုတ်",
@@ -1182,6 +1213,12 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return "reply_only", ["ကျေးဇူးတင်ပါတယ်ဗျ 🙏"], None
     if "goodnight" in intents:
         return "reply_only", ["ကောင်းသောညလေးဖြစ်ပါစေ"], None
+    if "referral" in intents:
+        # A referral is a thank-you, never the buy/trial menu.
+        return ("reply_only",
+                [f"{head}၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏 သူငယ်ချင်းတွေ လာဝယ်ရင် "
+                 f"အဆင်ပြေအောင် ကူညီပေးပါ့မယ်နော် 😊"],
+                None)
     if "scammer_ask" in intents:
         # An accusation needs a real human answer — deny calmly,
         # reassure, offer help. Never the slip nudge (v1.1.1).
@@ -1263,6 +1300,18 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                       f"ကောင်းပါပြီနော် — တစ်ခုခု လိုအပ်ရင် ပြောပေးပါဗျ 🙏",
                       f"{head}၊ အဆင်ပြေသွားပြီဆိုတော့ ဝမ်းသာပါတယ်ဗျ 😊 "
                       f"လိုအပ်တာ ရှိရင် အချိန်မရွေး ပြောပေးနော် 🙏")], None)
+    if "server_unavailable" in intents:
+        # "korea" (user 2026-12-03 04:41) — a server the bot does
+        # not sell. Say so plainly and name the three that exist.
+        # Never the slip nudge, never a plan interrogation.
+        # (v1.2.3: checked BEFORE swap_ask — "us နဲ့လဲပေး" (live
+        # test 2026-12-03 05:57) must answer "US ဆာဗာ မရှိဘူး",
+        # not start a swap; user 2026-12-03 05:59: SG/JP/TH ပဲရတယ်.)
+        asked = ctx.get("server_asked") or "အဲ့ ဆာဗာ"
+        return ("reply_only",
+                [f"{head}၊ {asked} ဆာဗာ မရှိပါဘူးဗျ 😅 SG / JP / TH ၃ ခုပဲ "
+                 f"ရှိပါတယ်နော် — ဘယ်ဆာဗာ ယူမလဲနော်။"],
+                None)
     # A "swap" question from someone whose key is failing but who
     # owns no key yet (SBH II, Soe Tint) is a diagnostic + policy
     # question, not a swap — skip this block so the not_working
@@ -1432,6 +1481,23 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("ask_key_name",
                 [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 ဘယ်သူ့နာမည်နဲ့ ထုတ်ပေးရမလဲနော် — "
                  f"နာမည်လေး ပြောပေးပါဗျ။"], None)
+    if "renew" in intents:
+        # "သက်တမ်းထပ်တိုးချင်လို့ပါ" — extend the key. Same shape as
+        # a buy (fresh key, same name, new expiry), so mirror the
+        # buy flow with renewal wording.
+        if not eff_months:
+            return ("ask_months",
+                    [f"{head}၊ သက်တမ်းတိုးပေးပါ့မယ်ဗျ 😊 ဘယ်နှစ်လ "
+                     f"တိုးမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ။"], None)
+        if not fresh_server:
+            return ("ask_server",
+                    [f"{head}၊ {eff_months} လ တိုးပေးပါ့မယ်ဗျ 😊 "
+                     f"ဘယ်ဆာဗာ ကီးလဲနော် — SG လား၊ JP လား၊ TH လား။"],
+                    None)
+        return ("ask_slip",
+                [f"{head}၊ {eff_months} လ ({fresh_server}) သက်တမ်း "
+                 f"တိုးပေးပါ့မယ်ဗျ 😊\n\n"
+                 + pick("ငွေလွှဲပြီးရင် slip လေး ပို့ပေးပါဗျ — slip ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏", "လွှဲပြီးပြီဆိုရင် slip လေး ပို့ပေးနော် — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏", "slip လေး ပို့ပေးပါဗျ — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်နော် 🙏")], None)
     if "buy" in intents:
         # Same plan repeated while a slip is already awaited: never
         # re-send the full plan prompt — one short nudge only.
@@ -1553,6 +1619,15 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  f"ပြောင်းသွားရင် သုံးလို့ရပါပြီဗျ။\n\n"
                  f"ကီးလေး ဝယ်ချင်ရင် ဘယ်ဆာဗာ ယူမလဲနော် — SG / JP / TH 😊"],
                 None)
+    if "app_ask" in intents:
+        # "ဘယ် app နဲ့ သုံးရမလဲ" — the Outline VPN app, from the
+        # official stores. Short: name the app, say where to get it.
+        return ("reply_only",
+                [f"{head}၊ Outline VPN app လေးနဲ့ သုံးရပါတယ်ဗျ 😊\n\n"
+                 f"Play Store / App Store မှာ Outline VPN လို့ "
+                 f"ရိုက်ရှာပြီး download လုပ်ပါဗျ — ကီးလေး copy ကူးပြီး "
+                 f"app ထဲမှာ + နှိပ်ပြီး paste လုပ်ရုံပါပဲနော် 🙏"],
+                None)
     if "gb_question" in intents:
         # "GB လိုလား" (user 2026-12-03 04:36) — GB is the data
         # allowance inside the key, not something the customer
@@ -1564,18 +1639,25 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  f"မလိုပါဘူးဗျ၊ ကီးဖိုးထဲမှာ ပါပြီးသားပါဗျ။\n\n"
                  f"ကီးလေး ဝယ်ချင်ရင် ဘယ်ဆာဗာ ယူမလဲနော် — SG / JP / TH 😊"],
                 None)
-    if "server_unavailable" in intents:
-        # "korea" (user 2026-12-03 04:41) — a server the bot does
-        # not sell. Say so plainly and name the three that exist.
-        # Never the slip nudge, never a plan interrogation.
-        asked = ctx.get("server_asked") or "အဲ့ ဆာဗာ"
+    if "same_code_ask" in intents:
+        # "Code က အဲ့ code ပဲဆက်သုံးရမှာလား" — each key has its own
+        # code; the bought key is a NEW code, so use the new one.
         return ("reply_only",
-                [f"{head}၊ {asked} ဆာဗာ မရှိပါဘူးဗျ 😅 SG / JP / TH ၃ ခုပဲ "
-                 f"ရှိပါတယ်နော် — ဘယ်ဆာဗာ ယူမလဲနော်။"],
+                [f"{head}၊ ကီးတစ်ခုစီမှာ code တစ်ခုစီပါဗျ 😊 အသစ် "
+                 f"ဝယ်ထားတဲ့ ကီးက code အသစ်ပါ — ပို့ပေးထားတဲ့ ကီးအသစ်"
+                 f"လေးကို သုံးပါဗျ၊ အရင်ကီးလေးနဲ့ ဆက်သုံးလို့ မရပါဘူး"
+                 f"နော် 🙏"],
                 None)
     if "how_are_you" in intents:
         return ("reply_only",
                 ["နေကောင်းပါတယ်ဗျ 😊 မေးပေးတာ ကျေးဇူးတင်ပါတယ်နော် 🙏"],
+                None)
+    if "already_told" in intents:
+        # "ပြောထားတယ်လေ" — they already told us once. Apologise
+        # briefly and ask them to repeat it.
+        return ("reply_only",
+                [f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 ခုနက ပြောထားတာလေး "
+                 f"မမှတ်မိလိုက်လို့ဗျ — ပြန်ပြောပေးပါလားနော် 😊"],
                 None)
     if "confused" in intents:
         return ("reply_only",

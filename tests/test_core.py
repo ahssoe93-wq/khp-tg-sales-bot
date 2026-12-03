@@ -673,6 +673,43 @@ class TestSBHIntentsV12(unittest.TestCase):
         self.assertIsNone(core.detect_unavailable_server("JP ဝယ်မယ်"))
         self.assertIn("server_unavailable", core.classify("korea"))
 
+    def test_us_is_server_unavailable(self):
+        # v1.2.3 (live test 2026-12-03 05:57): a bare "US" got the
+        # generic fallback — "usa" was mapped but the "us" token
+        # was not, so the user had to be told SG/JP/TH only by hand.
+        self.assertEqual(core.detect_unavailable_server("US"),
+                         "အမေရိက")
+        self.assertEqual(core.detect_unavailable_server("us နဲ့လဲပေး"),
+                         "အမေရိက")
+        self.assertIn("server_unavailable", core.classify("US"))
+        self.assertIn("server_unavailable",
+                      core.classify("us နဲ့လဲပေး"))
+
+    def test_referral(self):
+        # v1.2.3 (live test 2026-12-03 05:56): "သူငယ်ချင်းတွေကို
+        # လမ်းညွှန်ပေးလိုက်ပါမယ်" got the buy/trial menu.
+        self.assertIn("referral", core.classify(
+            "သူငယ်ချင်းတွေကို လမ်းညွှန်ပေးလိုက်ပါမယ်"))
+
+    def test_already_told(self):
+        # v1.2.3 (Koko Aung 2026-12-01 23:08): "ပြောထားတယ်လေ".
+        self.assertIn("already_told", core.classify("ပြောထားတယ်လေ"))
+        self.assertIn("already_told", core.classify("ပြောပြီးသားပါ"))
+
+    def test_renew(self):
+        # v1.2.3 (Gloria 2026-12-02): "သက်တမ်းထပ်တိုးချင်လို့ပါ".
+        self.assertIn("renew", core.classify("သက်တမ်းထပ်တိုးချင်လို့ပါ"))
+        self.assertIn("renew", core.classify("သက်တမ်းတိုးချင်တယ်"))
+
+    def test_same_code_ask(self):
+        # v1.2.3 (H Mk 2026-12-03 05:00).
+        self.assertIn("same_code_ask", core.classify(
+            "Code က အဲ့ code ပဲဆက်သုံးရမှာလား"))
+
+    def test_app_ask(self):
+        # v1.2.3 (Kk Kk 2026-12-02): "ဘယ် app နဲ့ သုံးရမလဲ".
+        self.assertIn("app_ask", core.classify("ဘယ် app နဲ့ သုံးရမလဲ"))
+
 
 class TestExtractKeyNameV12(unittest.TestCase):
     def test_latin_token_with_plan(self):
@@ -775,6 +812,53 @@ class TestDecideV12(unittest.TestCase):
             {"server_unavailable"}, {"server_asked": "ကိုရီးယား"})
         self.assertIn("ကိုရီးယား", replies[0])
         self.assertIn("SG / JP / TH", replies[0])
+
+    def test_server_unavailable_beats_swap_ask(self):
+        # v1.2.3: "us နဲ့လဲပေး" must answer "US ဆာဗာ မရှိဘူး",
+        # not start a swap — even for a customer who owns a key
+        # (user 2026-12-03 05:59: SG/JP/TH ပဲရတယ်).
+        action, replies, _p = self._decide(
+            {"swap_ask", "server_unavailable"},
+            {"server_asked": "အမေရိက", "has_key": True})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("အမေရိက", replies[0])
+        self.assertIn("မရှိပါဘူးဗျ", replies[0])
+        self.assertNotIn("လဲပေးရမလဲ", replies[0])
+
+    def test_referral_thanks_not_menu(self):
+        _a, replies, _p = self._decide({"referral"})
+        self.assertIn("ကျေးဇူးတင်ပါတယ်", replies[0])
+        self.assertNotIn("ဝယ်ချင်တာလား", replies[0])
+        self.assertNotIn("အစမ်းကီး", replies[0])
+
+    def test_already_told_asks_repeat(self):
+        _a, replies, _p = self._decide({"already_told"})
+        self.assertIn("ပြန်ပြောပေး", replies[0])
+        self.assertNotIn("slip လေး", replies[0])
+
+    def test_renew_asks_months_then_server_then_slip(self):
+        action, replies, _p = self._decide({"renew"})
+        self.assertEqual(action, "ask_months")
+        self.assertIn("တိုးမလဲ", replies[0])
+        action, replies, _p = core.decide(
+            {"name": "Test", "form": None}, {"renew"}, None, None, None,
+            {"text_months": 3})
+        self.assertEqual(action, "ask_server")
+        self.assertIn("တိုးပေးပါ့မယ်ဗျ", replies[0])
+        action, replies, _p = core.decide(
+            {"name": "Test", "form": None}, {"renew"}, None, None, None,
+            {"text_months": 3, "text_server": "JP"})
+        self.assertEqual(action, "ask_slip")
+        self.assertIn("တိုးပေးပါ့မယ်ဗျ", replies[0])
+
+    def test_app_ask_names_outline(self):
+        _a, replies, _p = self._decide({"app_ask"})
+        self.assertIn("Outline VPN", replies[0])
+        self.assertIn("Play Store", replies[0])
+
+    def test_same_code_ask_new_code(self):
+        _a, replies, _p = self._decide({"same_code_ask"})
+        self.assertIn("code အသစ်", replies[0])
 
     def test_scammer_denial_has_official_channels(self):
         _a, replies, _p = self._decide({"scammer_ask"})

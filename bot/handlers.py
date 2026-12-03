@@ -1055,7 +1055,12 @@ _ANSWERABLE_WHILE_WAITING = {
     "key_longevity", "greeting", "how_are_you", "whoami",
     "ai_question", "purpose_jp", "purpose_th", "blessing",
     "goodnight", "scammer_ask", "unlimited", "reseller", "chinese",
-    "gift", "gb_check", "debt_ask", "works_ok"}
+    "gift", "gb_check", "debt_ask", "works_ok",
+    # v1.2.3 teaching: real questions with a reply_only answer —
+    # referral thank-you, "already told you", which app, same code,
+    # and a country the bot does not sell.
+    "referral", "already_told", "app_ask", "same_code_ask",
+    "server_unavailable"}
 
 
 # The plain-truth line for a slip that has waited too long (used by
@@ -1101,7 +1106,7 @@ async def _answer_while_waiting(update, context, st, user, customer,
 # ("JP 3လစာ") counts too; a single bare piece ("3လ" / "JP" alone)
 # may belong to the checked slip, so it stays.
 _BREAKOUT_INTENTS = {"buy", "swap_ask", "not_working",
-                     "credit", "key_not_received"}
+                     "credit", "key_not_received", "renew"}
 # NOTE: "trial" is deliberately NOT a breakout — a "Free လား"
 # while waiting gets the trial INFO reply (via
 # _answer_while_waiting) and the checking state stays put (user
