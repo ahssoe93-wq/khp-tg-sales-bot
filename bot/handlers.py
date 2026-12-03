@@ -1056,7 +1056,8 @@ def _decide_ctx(st, user, customer, intents, text, text_months,
 # pressure toward the honest reply, never a decide() answer.
 _ANSWERABLE_WHILE_WAITING = {
     "how_to_use", "gb_question", "trial", "price", "servers_ask",
-    "pay_how", "what_is_vpn", "line_quality", "which_better",
+    "pay_how", "payment_methods", "what_is_vpn", "line_quality",
+    "which_better",
     "key_longevity", "greeting", "how_are_you", "whoami",
     "ai_question", "purpose_jp", "purpose_th", "blessing",
     "goodnight", "scammer_ask", "unlimited", "reseller", "chinese",
@@ -1075,15 +1076,26 @@ HONEST_CHECKING_LINE = (
     "အတည်ပြုပြီးတာနဲ့ ကီးလေး ချက်ချင်း ပို့ပေးပါ့မယ်ဗျ။ ခနလေး စောင့်ပေးပါနော်။")
 
 
-async def _ai_answer(st, customer, text, fallback):
-    """Try the Gemini talk layer for a pure-unknown message; fall
-    back to the dictated wording when the AI is unavailable (no key
-    set, API error, timeout, unsafe reply). Never raises. The last
-    few turns live in customer["talk_history"] (max 3, text only,
-    capped per turn — v1.2.7, was 6: the prompt is the speed cost)
-    so the AI sees context. The AI call runs in a
-    thread (run_in_executor, not to_thread — the VPS Python may be
-    3.8, where to_thread does not exist)."""
+# Brief acknowledgment used when the AI call fails while a buy
+# choice is pending (v1.2.10, live 2026-12-03 23:16-23:17): the
+# generic "don't understand" fallback must NEVER answer a customer
+# who is mid-buy — it reads as if the bot forgot the conversation.
+# A short ack + the pending question re-asked once is the honest
+# failure mode; the flow state is kept.
+MID_FLOW_AI_FAIL_ACK = "ဟုတ်ကဲ့ဗျ 😊"
+
+
+async def _ai_answer_or_none(st, customer, text):
+    """Try the Gemini talk layer; return the reply, or None when the
+    AI is unavailable (no key set, API error, timeout, unsafe
+    reply). Never raises. The last few turns live in
+    customer["talk_history"] (max 3, text only, capped per turn —
+    v1.2.7, was 6: the prompt is the speed cost) so the AI sees
+    context. The AI call runs in a thread (run_in_executor, not
+    to_thread — the VPS Python may be 3.8, where to_thread does
+    not exist). History is recorded exactly as before — the user
+    turn always, the bot turn only when the AI answered (a failed
+    call leaves no bot turn behind)."""
     history = [t for t in (customer.get("talk_history") or [])
                if isinstance(t, dict)][-MAX_HISTORY_TURNS:]
     reply = None
@@ -1096,6 +1108,16 @@ async def _ai_answer(st, customer, text, fallback):
     if reply:
         history.append({"role": "bot", "text": reply[:500]})
     customer["talk_history"] = history[-MAX_HISTORY_TURNS:]
+    return reply
+
+
+async def _ai_answer(st, customer, text, fallback):
+    """Try the Gemini talk layer for a pure-unknown message; fall
+    back to the dictated wording when the AI is unavailable. Never
+    raises. Used ONLY where no buy choice is pending — the generic
+    fallback is the safety net there and nowhere else (v1.2.10:
+    a mid-flow AI failure never gets the fallback)."""
+    reply = await _ai_answer_or_none(st, customer, text)
     return reply or fallback
 
 
@@ -1135,6 +1157,14 @@ async def _answer_while_waiting(update, context, st, user, customer,
         # replies[1] is that re-prompt, replies[0] the fallback.
         if len(replies) > 1 and replies[1]:
             await _send(update, context, replies[1])
+        state_mod.save(st)
+        return True
+    if action == "reply_then_ask":
+        # (v1.2.10) A rule answer while a slip is being checked: send
+        # the ANSWER only (replies[0]) — the pending buy question is
+        # NOT re-asked here, and the waiting state is untouched.
+        if replies:
+            await _send(update, context, replies[0])
         state_mod.save(st)
         return True
     if action not in ("reply_only", "follow_up") or not replies:
@@ -1481,10 +1511,24 @@ async def on_text(update, context):
         # question ONCE. The flow state is kept — expecting is not
         # touched by this action (see the tracking below), so the
         # next valid choice still completes the plan.
-        await _send(update, context, await _ai_answer(
-            st, customer, text, replies[0] if replies else ""))
+        # (v1.2.10, live 2026-12-03 23:16: when the AI call FAILS
+        # here, the generic "don't understand" fallback must NEVER
+        # be sent — a customer mid-buy gets a brief ack instead,
+        # then the pending question once. The fallback is only for
+        # no-pending-question + no-rule-matched + AI-failed.)
+        ai_text = await _ai_answer_or_none(st, customer, text)
+        await _send(update, context, ai_text or MID_FLOW_AI_FAIL_ACK)
         if len(replies) > 1 and replies[1]:
             await _send(update, context, replies[1])
+    elif action == "reply_then_ask":
+        # (v1.2.10) Rule-based answer + pending question re-ask — no
+        # AI call is ever made for this action. replies[0] is the
+        # rule answer (e.g. the payment details), replies[1] the
+        # pending question. Flow state is kept — expecting is not
+        # touched by this action, so the next valid choice still
+        # completes the plan.
+        for r in replies:
+            await _send(update, context, r)
     else:
         for r in replies:
             await _send(update, context, r)

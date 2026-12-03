@@ -1,4 +1,4 @@
-"""AI talk layer (v1.2.9) — free Gemini, talk ONLY.
+"""AI talk layer (v1.2.10) — free Gemini, talk ONLY.
 
 The bot is a keyword machine; the user wants it to talk like a human
 (user 2026-12-03 18:37: "bot က လူလို သဘာဝကျအောင် ပြောနိုင်တဲ့ ai").
@@ -41,6 +41,31 @@ seeded with all 148 manual txns (data/used_txns_seed.json,
 read-only), and a slip with NO txn number is never auto-issued —
 it goes to the owner for vision check. See sales_core.used_txns
 and handlers.on_photo check (6).
+
+v1.2.10 (payment questions + bare acks + mid-flow AI failure —
+live 2026-12-03 23:16-23:17): "ဘာနဲ့ငွေပို့ရမလဲ" mid-buy-flow got
+the generic fallback ("ငွေပို့" matched no rule, AI failed) and a
+bare "အေး" got it too (not an ack word, AI failed). So: a new
+rule intent payment_methods (wide keywords, payment details
+first + pending question re-asked once, never AI); bare
+acknowledgments ("အေး", "အေးပါ" added, ack comparison now
+canonicalizes both sides so virama variants match) are a short
+rule reply with NO AI call; and a mid-flow AI failure now sends
+a brief ack + the pending question once — the generic fallback
+is only for no-pending-question + no-rule-matched + AI-failed.
+See sales_core.decide (reply_then_ask) and handlers
+(_ai_answer_or_none, MID_FLOW_AI_FAIL_ACK).
+
+v1.2.10 (AI retry — user 2026-12-03 23:19, live feedback:
+"Gemini is useless too, the bot is just templates" — and he is
+right: when the Gemini call failed, the bot fell back to canned
+template lines. The call now RETRIES ONCE on timeout or server
+error (5xx/503) before giving up — one retry only, same 10s
+timeout per attempt, only on timeout/server-error, never on a
+bad/empty reply. Typical replies stay fast (1.5–2.6s); the retry
+only costs time when the first call actually failed, and it is
+what turns a template fallback into a natural reply. See
+ai_reply + _retryable below.
 
 Safety rules (hard):
 - The key comes only from the GEMINI_API_KEY environment variable
@@ -163,13 +188,37 @@ def _clean_reply(text):
     return t
 
 
+def _short_reason(exc):
+    """Failure reason without the "failed: " prefix — shared by
+    _exc_reason (the final-failure log line) and the retry log line."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return "HTTP %s" % exc.code
+    return type(exc).__name__
+
+
 def _exc_reason(exc):
     """Short failure reason for the log line — the exception class
     (or the HTTP status), never the message: it could carry a URL
     with the key in it."""
+    return "failed: %s" % _short_reason(exc)
+
+
+def _retryable(exc):
+    """Timeout or server error only (v1.2.10): a first call that
+    timed out or got a 5xx deserves ONE retry — free-tier
+    flakiness, not a dead key — and the retry is what turns a
+    template fallback into a natural reply. A bad/empty reply is
+    NEVER retried (it is not a transport failure: the call
+    succeeded, the reply was unusable), and neither is a 4xx
+    (the request itself is wrong — retrying it changes nothing).
+    A URLError counts only when its reason is a timeout."""
     if isinstance(exc, urllib.error.HTTPError):
-        return "failed: HTTP %s" % exc.code
-    return "failed: %s" % type(exc).__name__
+        return exc.code >= 500
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, TimeoutError)
+    return False
 
 
 def _drop_reason(text):
@@ -197,23 +246,37 @@ def ai_reply(text, history=None, _post=None):
     """One Gemini call for a free-form customer message. Returns the
     reply text, or None when the AI is unavailable or the reply is
     unsafe — the caller then uses the dictated fallback. Never
-    raises. _post is injected by tests (a fake transport)."""
+    raises. _post is injected by tests (a fake transport).
+    (v1.2.10) ONE retry on timeout / server error (5xx) only: the
+    first attempt fails, the second is tried with the same 10s
+    timeout; a bad/empty reply is never retried. Both call sites
+    (main on_text ai_reply and the mid-flow ai_reply_then_ask path)
+    go through here, so both get the retry."""
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return None
     start = time.monotonic()
-    try:
-        payload = {
-            "contents": [{"parts": [{"text": _build_prompt(text, history)}]}],
-            "systemInstruction": {"parts": [{"text": AI_SYSTEM}]},
-        }
-        post = _post or _post_json
-        resp = post(gemini_url() + "?key=" + key, payload, AI_TIMEOUT_S)
-        raw = _extract_text(resp)
-        reply = _clean_reply(raw)
-        if reply is None:
-            _log_fail(_drop_reason(raw), start)
-        return reply
-    except Exception as exc:
-        _log_fail(_exc_reason(exc), start)
-        return None
+    payload = {
+        "contents": [{"parts": [{"text": _build_prompt(text, history)}]}],
+        "systemInstruction": {"parts": [{"text": AI_SYSTEM}]},
+    }
+    post = _post or _post_json
+    url = gemini_url() + "?key=" + key
+    for attempt in (1, 2):
+        try:
+            resp = post(url, payload, AI_TIMEOUT_S)
+            raw = _extract_text(resp)
+            reply = _clean_reply(raw)
+            if reply is None:
+                _log_fail(_drop_reason(raw), start)
+            return reply
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 1 and _retryable(exc):
+                # Free-tier flakiness, not a dead key — one retry
+                # is what saves this reply from a template line.
+                log.warning("ai_reply retrying after %s (%.0f ms)",
+                            _short_reason(exc),
+                            (time.monotonic() - start) * 1000)
+                continue
+            _log_fail(_exc_reason(exc), start)
+            return None

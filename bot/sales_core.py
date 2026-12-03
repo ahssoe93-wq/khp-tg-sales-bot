@@ -981,6 +981,19 @@ def classify(text, has_photo=False):
     if has(t, "ဖုန်း ၂ လုံး", "ဖုန်း 2 လုံး", "ဖုန်းနှစ်လုံး",
            "ဖုန်း နှစ်လုံး", "ဖုန်းဘယ်နှစ်လုံး", "ဖုန်း ဘယ်နှစ်လုံး"):
         out.add("multi_device")
+    # Payment methods (v1.2.10, live 2026-12-03 23:17: "ဘာနဲ့ငွေပို့ရမလဲ"
+    # mid-buy-flow got the generic fallback — "ငွေပို့" matched NO rule
+    # and the AI call failed. A payment question is a core buy
+    # question: it must NEVER fall to AI or the fallback. The keyword
+    # set is deliberately wide — how to send money, the account
+    # numbers, the word for money itself. "လွှဲပြီးပြီ" (paid_claim)
+    # is NOT here: it says the money was ALREADY sent, so decide()'s
+    # paid_claim branch (which runs first) answers it, never this one.
+    if has(t, "ငွေပို့", "ငွေလွှဲ", "ဘယ်လိုပေး", "ပိုက်ဆံ", "kpay",
+           "wave", "payment", "ဘာနဲ့ပေး", "ဘာနဲ့လွှဲ", "ဘယ်လိုလွှဲ",
+           "ငွေပေးနည်း", "လွှဲနည်း", "ဘယ်အကောင့်", "အကောင့်နံပါတ်",
+           "how to pay"):
+        out.add("payment_methods")
     if has(t, "kpay", "wave", "ငွေလွှဲ", "ဘယ်လိုပေး", "how to pay",
            "payment", "slip"):
         out.add("pay_how")
@@ -1008,10 +1021,21 @@ def classify(text, has_photo=False):
                  "ဟုတ်ကဲ့", "ဟုတ်တယ်", "အိုကေ", "u pp bya",
                  "thanks", "thank", "thank you", "ကျေးဇူး", "ကျေးဇူးပါ",
                  "👍", "🙏", "😊", "ok ပါ", "ဟုတ်ကဲ့ပါ", "ဟုတ်ကဲ့ဗျ",
-                 "ဟုတ္ကဲ့")
+                 "ဟုတ္ကဲ့",
+                 # (v1.2.10, live 2026-12-03 23:16: a bare "အေး" got the
+                 # generic fallback — it was not in the list, so it
+                 # went to the AI layer and the AI call failed. A bare
+                 # acknowledgment is a rule, never an AI call.)
+                 "အေး", "အေးပါ")
+    # Canonicalize BOTH sides (v1.2.10): the input is already norm()ed
+    # (virama -> asat) but the literals were compared raw — so the
+    # virama literal "ဟုတ္ကဲ့" above could NEVER match, and a
+    # virama-typed "အေး" would miss too. has() canonicalizes its
+    # literals the same way; this list now does too.
+    ack_set = {_canon(w) for w in ack_words}
     lines = [ln.strip().lower().strip(".,!?…။၊")
              for ln in norm(text).split("\n") if ln.strip()]
-    if lines and all(ln in ack_words for ln in lines):
+    if lines and all(_canon(ln) in ack_set for ln in lines):
         out.add("ack")
     return out or {"unknown"}
 
@@ -1039,6 +1063,19 @@ def price_short():
     return ("၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
             "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
             "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။")
+
+
+def payment_methods_reply(head):
+    """The payment details (v1.2.10): KPay + Wave numbers, slip
+    request, note "Payment". ONE source of truth for the
+    payment_methods and pay_how rule replies — the numbers must
+    never drift between two copies."""
+    return (pick(f"{head}၊ ရပါတယ်ဗျ 😊\n\n",
+                 f"{head}၊ ဟုတ်ကဲ့ဗျ 😊\n\n")
+            + "💳 KPay — 09763423467 (U Aung Hein Soe)\n"
+            "💳 Wave — 09668560403 (Than Zaw Oo)\n\n"
+            "လွဲပြီးရင် slip လေး ပို့ပေးပါဗျ 🙏\n\n"
+            "Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။")
 
 
 # Greeting introduction (v1.2.4, user 2026-12-03 18:28, live test:
@@ -1188,7 +1225,8 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     """Decide what to do for one customer.
     Returns (action, replies, plan_hint) where action is one of:
       issue / ask_server / ask_months / ask_slip / reply_only / follow_up /
-      swap_ask / swap_issue / ai_reply / none.
+      swap_ask / swap_issue / ai_reply / ai_reply_then_ask /
+      reply_then_ask / none.
     ai_reply (v1.2.5): the pure-unknown fallback — handlers try the
     Gemini talk layer first and send replies[0] (the dictated
     fallback) when the AI is unavailable. plan_hint = (months, server)
@@ -1196,7 +1234,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     ai_reply_then_ask (v1.2.6): pure-unknown while a buy choice
     (server/months) is pending — handlers send the AI answer first,
     then replies[1] (the pending question) once. replies[0] is the
-    dictated fallback (AI safety net). The buy-flow state is kept."""
+    dictated fallback (AI safety net). The buy-flow state is kept.
+    reply_then_ask (v1.2.10): the RULE-based twin — a real question
+    (payment methods) while a buy choice is pending. handlers send
+    replies[0] (the rule answer) first, then replies[1] (the pending
+    question) once. No AI call is ever made for this action, so it
+    can never fall back to the generic "don't understand" wording.
+    The buy-flow state is kept."""
     form = customer.get("form")
     f = form_of(form)
     head = f"{f} ရေ" if f else ""
@@ -1594,14 +1638,29 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                       f"{head}၊ အစမ်းကီးလေးတွေက အပေါ်က auto-reply ထဲမှာ "
                       f"ပါပါတယ်နော် 😊 SG/JP/TH ၃ ခုလုံး စမ်းကြည့်လို့ရပါတယ် — "
                       f"စမ်းပြီးရင် ဘယ်ဟာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ")], None)
+    if "payment_methods" in intents:
+        # (v1.2.10, live 2026-12-03 23:17: "ဘာနဲ့ငွေပို့ရမလဲ" mid-buy-flow
+        # got the generic fallback — no rule matched and the AI call
+        # failed. A payment question is a core buy question: it NEVER
+        # falls to AI or the fallback. Standalone: the payment details.
+        # Mid-flow (server/months pending): the payment details first,
+        # then the pending question re-asked ONCE — the rule-based
+        # twin of ai_reply_then_ask, with the flow state kept. The
+        # handler sends both replies and touches nothing else.)
+        reply = payment_methods_reply(head)
+        if ctx.get("expecting") == "server":
+            return ("reply_then_ask",
+                    [reply,
+                     f"{head}၊ ဆာဗာလေး ရွေးပေးပါဗျ — SG / JP / TH 😊"],
+                    None)
+        if ctx.get("expecting") == "months":
+            return ("reply_then_ask",
+                    [reply,
+                     f"{head}၊ ဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ 😊"],
+                    None)
+        return ("reply_only", [reply], None)
     if "pay_how" in intents:
-        return ("reply_only",
-                [pick(f"{head}၊ ရပါတယ်ဗျ 😊\n\n",
-                      f"{head}၊ ဟုတ်ကဲ့ဗျ 😊\n\n")
-                 + f"💳 KPay — 09763423467 (U Aung Hein Soe)\n"
-                 f"💳 Wave — 09668560403 (Than Zaw Oo)\n\n"
-                 f"လွဲပြီးရင် slip လေး ပို့ပေးပါဗျ 🙏\n\n"
-                 f"Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။"], None)
+        return ("reply_only", [payment_methods_reply(head)], None)
     if "pay_promise" in intents:
         return ("reply_only",
                 [f"{head}၊ ရပါတယ်နော်။ လွှဲပေးလိုက်ပါနော် 🙏"], None)

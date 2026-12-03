@@ -1454,3 +1454,67 @@ class TestDuplicateSlipV129(FlowTestCase):
         self.assertTrue(any("🔴 ထူးခြားချက်" in t
                             and "QR TXN MISMATCH" in t
                             for t in self._owner_texts()))
+
+
+# ================================================================ v1.2.10
+class TestPaymentAckV1210(FlowTestCase):
+    """v1.2.10 — payment questions + bare acks + mid-flow AI
+    failure, live 2026-12-03 23:16-23:17. All rule-based: no AI
+    call is made for a payment question or a bare ack, and a
+    mid-flow AI failure never yields the generic fallback."""
+
+    def test_payment_question_mid_flow_no_ai_call(self):
+        # (b) The exact live case: "ကီးဝယ်မယ်" then
+        # "ဘာနဲ့ငွေပို့ရမလဲ" — payment details first, pending
+        # months question re-asked once, state kept, no AI call.
+        handlers._customer(self.st, self.user)["expecting"] = "months"
+        with mock.patch("bot.handlers.ai_reply") as m:
+            self._text("ဘာနဲ့ငွေပို့ရမလဲ")
+        m.assert_not_called()
+        self.assertIn("09763423467", self.bot.sent[-2][1])
+        self.assertIn("09668560403", self.bot.sent[-2][1])
+        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ",
+                         " ".join(t for _c, t, _k in self.bot.sent))
+        self.assertEqual(self._customer().get("expecting"), "months")
+
+    def test_payment_question_standalone_no_ai_call(self):
+        # (a) Standalone payment question: payment details, no AI.
+        with mock.patch("bot.handlers.ai_reply") as m:
+            self._text("ဘာနဲ့ငွေပို့ရမလဲ")
+        m.assert_not_called()
+        self.assertIn("09763423467", self.bot.sent[-1][1])
+        self.assertIn("09668560403", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", self.bot.sent[-1][1])
+
+    def test_bare_ae_gets_ack_no_ai_call(self):
+        # (c) A bare "အေး": short ack, no AI call, no fallback,
+        # no buy-flow trigger.
+        with mock.patch("bot.handlers.ai_reply") as m:
+            self._text("အေး")
+        m.assert_not_called()
+        self.assertEqual(len(self.bot.sent), 1)
+        reply = self.bot.sent[0][1]
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", reply)
+        self.assertNotIn("ဘယ်နှစ်လယူမလဲနော်", reply)
+        self.assertNotIn("ဆာဗာလေး", reply)
+        self.assertLess(len(reply), 30)
+
+    def test_payment_while_waiting_answered_no_reask(self):
+        # A payment question while a slip is being checked: the
+        # payment details are answered, the pending buy question
+        # is NOT re-asked, the waiting state is untouched.
+        cust = handlers._customer(self.st, self.user)
+        cust["checking_slip"] = True
+        update = self._update("ဘာနဲ့ငွေပို့ရမလဲ")
+        with mock.patch("bot.handlers.ai_reply") as m:
+            answered = asyncio.run(handlers._answer_while_waiting(
+                update, self.ctx, self.st, self.user, cust,
+                {"payment_methods"}, "ဘာနဲ့ငွေပို့ရမလဲ",
+                None, None, None, None))
+        m.assert_not_called()
+        self.assertTrue(answered)
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("09763423467", self.bot.sent[0][1])
+        self.assertIn("09668560403", self.bot.sent[0][1])
+        self.assertTrue(cust.get("checking_slip"))

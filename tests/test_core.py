@@ -1456,3 +1456,96 @@ class TestStalePlanV121(unittest.TestCase):
             {"slip_verified": True, "text_server": "SG"})
         self.assertEqual(action, "issue")
         self.assertEqual(hint, (3, "SG"))
+
+
+# ---------------------------------------------------------------- v1.2.10
+class TestV1210(unittest.TestCase):
+    """v1.2.10 (live 2026-12-03 23:16-23:17): "ဘာနဲ့ငွေပို့ရမလဲ"
+    mid-buy-flow and a bare "အေး" both got the generic fallback —
+    no rule matched and the AI call failed. Payment questions and
+    bare acknowledgments are rules now, never AI; a mid-flow AI
+    failure never yields the generic fallback (handlers, not here)."""
+
+    def _decide(self, intents, ctx=None, cust=None):
+        cust = cust or {"name": "Test", "form": None}
+        return core.decide(cust, intents, None, None, None, ctx or {})
+
+    # ---- (a) payment question standalone -------------------------
+    def test_payment_question_standalone(self):
+        # The exact live message: payment reply with BOTH numbers,
+        # never the fallback, never AI.
+        self.assertIn("payment_methods",
+                      core.classify("ဘာနဲ့ငွေပို့ရမလဲ"))
+        action, replies, _p = self._decide({"payment_methods"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("09763423467", replies[0])
+        self.assertIn("09668560403", replies[0])
+        self.assertIn("Payment", replies[0])
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", replies[0])
+
+    def test_payment_variants(self):
+        for t in ("ငွေဘယ်လိုလွှဲရမလဲ", "KPay နံပါတ်လေး",
+                  "ပိုက်ဆံဘယ်လိုပေးရမလဲ", "ဘာနဲ့ပေးရမလဲ",
+                  "Wave နံပါတ်လေး ပေးပါ", "ငွေလွှဲနည်းလေး",
+                  "ဘယ်အကောင့်ကို လွှဲရမလဲ"):
+            self.assertIn("payment_methods", core.classify(t), t)
+
+    # ---- (b) payment question mid-buy-flow -----------------------
+    def test_payment_mid_flow_server_pending(self):
+        # Payment reply first, then the pending server question
+        # re-asked once; state kept (the handler leaves expecting
+        # untouched for reply_then_ask).
+        ctx = {"expecting": "server"}
+        action, replies, _p = self._decide({"payment_methods"}, ctx)
+        self.assertEqual(action, "reply_then_ask")
+        self.assertIn("09763423467", replies[0])
+        self.assertIn("09668560403", replies[0])
+        self.assertIn("ဆာဗာလေး ရွေးပေးပါဗျ", replies[1])
+
+    def test_payment_mid_flow_months_pending(self):
+        ctx = {"expecting": "months"}
+        action, replies, _p = self._decide({"payment_methods"}, ctx)
+        self.assertEqual(action, "reply_then_ask")
+        self.assertIn("09763423467", replies[0])
+        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", replies[1])
+
+    def test_paid_claim_still_wins_over_payment_methods(self):
+        # "ငွေလွှဲပြီးပါပြီနော်" carries both intents — the money
+        # was ALREADY sent, so the paid-claim answer wins, never
+        # the payment details.
+        intents = core.classify("ငွေလွှဲပြီးပါပြီနော်")
+        self.assertIn("paid_claim", intents)
+        action, replies, _p = self._decide(intents)
+        self.assertNotIn("09763423467", replies[0])
+        self.assertIn("ငွေလွှဲပြီးပြီဆိုတာ သိပါပြီဗျ", replies[0])
+
+    # ---- (c) bare acknowledgments --------------------------------
+    def test_bare_ae_gets_ack(self):
+        # A bare "အေး" is an acknowledgment — short natural reply,
+        # no AI call, no fallback.
+        for t in ("အေး", "အေးပါ"):
+            self.assertEqual(core.classify(t), {"ack"}, t)
+            action, replies, _p = self._decide({"ack"})
+            self.assertEqual(action, "reply_only", t)
+            self.assertEqual(len(replies), 1, t)
+            self.assertLess(len(replies[0]), 30, t)
+            self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", replies[0], t)
+
+    def test_ack_virama_variants_match(self):
+        # (e) Virama-typed ack words match: "ဟုတ္ကဲ့" (U+1039)
+        # was a dead literal before — the input is canonicalized
+        # but the list was compared raw.
+        self.assertEqual(core.classify("ဟုတ္ကဲ့"), {"ack"})
+        # "ဝယ်မယ်" typed with virama still buys (regression guard).
+        self.assertIn("buy", core.classify("ဝယ်မယ်"))
+
+    def test_ack_mid_flow_does_not_start_buy_flow(self):
+        # An ack while months are pending is just an ack — it must
+        # not advance the flow and must not fall back.
+        ctx = {"expecting": "months"}
+        action, replies, _p = self._decide({"ack"}, ctx)
+        self.assertEqual(action, "reply_only")
+        self.assertEqual(len(replies), 1)
+        self.assertLess(len(replies[0]), 30)
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", replies[0])
+        self.assertNotIn("ဘယ်နှစ်လယူမလဲနော်", replies[0])

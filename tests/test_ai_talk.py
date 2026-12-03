@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI talk layer tests (v1.2.9) — free Gemini, talk only.
+"""AI talk layer tests (v1.2.10) — free Gemini, talk only.
 
 Unit tests use a mocked Gemini transport: no key, no network, no
 real credential anywhere. The live call was verified from this VM
@@ -50,6 +50,30 @@ def _fake_post(response=None, exc=None):
 
     post.calls = calls
     return post
+
+
+def _fake_post_seq(steps):
+    """A fake transport that runs one step per call: each step is
+    either a response dict or an exception to raise. Steps past
+    the last repeat the last one."""
+    calls = []
+
+    def post(url, payload, timeout):
+        calls.append((url, payload, timeout))
+        step = steps[min(len(calls) - 1, len(steps) - 1)]
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    post.calls = calls
+    return post
+
+
+def _http_error(code):
+    import io
+    import urllib.error
+    return urllib.error.HTTPError("https://example.invalid/", code,
+                                  "error", {}, io.BytesIO(b""))
 
 
 class TestAiReply(unittest.TestCase):
@@ -241,6 +265,70 @@ class TestAiReply(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GEMINI_API_KEY", None)
             self.assertFalse(ai_talk.ai_enabled())
+
+
+class TestAiRetryV1210(unittest.TestCase):
+    """v1.2.10 (user 2026-12-03 23:19: "Gemini is useless too, the
+    bot is just templates" — when the Gemini call failed, the bot
+    fell back to canned template lines): the AI call RETRIES ONCE
+    on timeout or server error (5xx) before giving up — one retry
+    only, same 10s timeout per attempt, never on a bad/empty reply
+    or a 4xx."""
+
+    def setUp(self):
+        self._env = mock.patch.dict(
+            os.environ, {"GEMINI_API_KEY": FAKE_KEY})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_timeout_then_success_returns_natural_reply(self):
+        # Stubbed first call times out, second succeeds: the
+        # natural AI reply is returned and the fallback is never
+        # used — exactly two calls, both with the 10s timeout.
+        natural = "ဟုတ်ကဲ့ဗျ 😊 ဖုန်းအသစ်မှာ ကီးအဟောင်းလေး ပြန်ထည့်ရင် ရပါတယ်ဗျ။"
+        post = _fake_post_seq([TimeoutError("timed out"),
+                               _resp(natural)])
+        out = ai_talk.ai_reply("ဖုန်းအသစ်လဲလိုက်လို့ ကီးလေး ပြန်ထည့်ရမလား",
+                               _post=post)
+        self.assertEqual(out, natural)
+        self.assertEqual(len(post.calls), 2)
+        self.assertTrue(all(t == ai_talk.AI_TIMEOUT_S
+                            for _u, _p, t in post.calls))
+
+    def test_server_error_503_then_success_retries(self):
+        natural = "ရပါတယ်ဗျ 😊"
+        post = _fake_post_seq([_http_error(503), _resp(natural)])
+        out = ai_talk.ai_reply("hi", _post=post)
+        self.assertEqual(out, natural)
+        self.assertEqual(len(post.calls), 2)
+
+    def test_both_calls_fail_returns_none_after_one_retry(self):
+        # Both attempts time out: None (the caller falls back
+        # gracefully) — and exactly TWO calls, never more.
+        post = _fake_post_seq([TimeoutError("timed out"),
+                               TimeoutError("timed out")])
+        self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+        self.assertEqual(len(post.calls), 2)
+
+    def test_bad_reply_never_retried(self):
+        # A bad/empty reply is not a transport failure: the call
+        # succeeded, the reply was unusable — no second call.
+        post = _fake_post_seq([_resp(""), _resp("ရပါတယ်ဗျ 😊")])
+        self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+        self.assertEqual(len(post.calls), 1)
+        post = _fake_post_seq([_resp("ကြည့်ပါ https://example.com/x"),
+                               _resp("ရပါတယ်ဗျ 😊")])
+        self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+        self.assertEqual(len(post.calls), 1)
+
+    def test_client_error_400_never_retried(self):
+        # A 4xx means the request itself is wrong — retrying it
+        # changes nothing.
+        post = _fake_post_seq([_http_error(400), _resp("ရပါတယ်ဗျ 😊")])
+        self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+        self.assertEqual(len(post.calls), 1)
 
 
 class TestDecideAiPlugIn(unittest.TestCase):
@@ -456,13 +544,31 @@ class TestAiHandler(unittest.TestCase):
         self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[-1][1])
         self.assertEqual(self._customer().get("expecting"), "months")
 
-    def test_off_topic_mid_flow_falls_back_when_ai_unavailable(self):
+    def test_off_topic_mid_flow_ai_failure_never_uses_generic_fallback(self):
+        # (d) v1.2.10: when the AI call fails mid-flow (both
+        # attempts — the mocked ai_reply returning None IS the
+        # both-failed outcome), the generic "don't understand"
+        # fallback must NEVER be sent — a brief ack + the pending
+        # question re-asked once, state kept.
         handlers._customer(self.st, self.user)["expecting"] = "months"
         with mock.patch("bot.handlers.ai_reply", return_value=None):
             self._text("ပါးရိုက်မယ်")
-        self.assertIn("နားမလည်လို့ပါခင်ဗျာ", self.bot.sent[-2][1])
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", self.bot.sent[-2][1])
+        self.assertEqual(self.bot.sent[-2][1],
+                         handlers.MID_FLOW_AI_FAIL_ACK)
         self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[-1][1])
         self.assertEqual(self._customer().get("expecting"), "months")
+
+    def test_off_topic_mid_flow_ai_failure_server_pending(self):
+        # Same, with the server question pending.
+        handlers._customer(self.st, self.user)["expecting"] = "server"
+        with mock.patch("bot.handlers.ai_reply", return_value=None):
+            self._text("ပါးရိုက်မယ်")
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", self.bot.sent[-2][1])
+        self.assertEqual(self.bot.sent[-2][1],
+                         handlers.MID_FLOW_AI_FAIL_ACK)
+        self.assertIn("ဆာဗာလေး ရွေးပေးပါဗျ", self.bot.sent[-1][1])
+        self.assertEqual(self._customer().get("expecting"), "server")
 
     def test_valid_months_choice_mid_flow_no_ai_call(self):
         handlers._customer(self.st, self.user)["expecting"] = "months"
