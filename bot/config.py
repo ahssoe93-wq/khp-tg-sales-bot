@@ -13,6 +13,10 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "5405888258") or 5405888258)
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "KHP25")
+
+# Bot version — bump on every release. /version reports it, so a
+# stale process on the VPS is visible from the chat alone.
+VERSION = "1.2.12"
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "data"))
 STATE_PATH = os.environ.get(

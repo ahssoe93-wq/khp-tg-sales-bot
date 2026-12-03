@@ -22,8 +22,8 @@ sys.path.insert(0, HERE)
 
 from bot import handlers, panels, state as state_mod, testkey  # noqa: E402
 from bot.config import (BOT_TOKEN, LOG_PATH, PANEL_PASSWORD,  # noqa: E402
-                        STATE_PATH)
-from bot.sales_core import _qr_payload, ocr_slip, used_txns  # noqa: E402
+                        STATE_PATH, VERSION)
+from bot.sales_core import _qr_payload, ocr_slip, txn_counts, used_txns  # noqa: E402
 
 
 def setup_logging():
@@ -77,6 +77,13 @@ def dry_run():
               "01004354071013373137" in used_txns(st))
         check("reuse check ignores fresh txn",
               "01009999999999999999" not in used_txns(st))
+        # v1.2.12: the fraud registry itself must load — a bot
+        # running without the seed has NO reuse protection.
+        counts = txn_counts(st)
+        check("seed txns loaded (>100)", counts["seed_ok"] is True
+              and (counts["seed"] or 0) > 100)
+        check("seed contains Kyaw Myo Lynn txn",
+              "01004354071028280707" in used_txns(st))
 
     # Read-only panel logins (no clients created).
     if not PANEL_PASSWORD:
@@ -130,7 +137,13 @@ def main():
     if not PANEL_PASSWORD:
         print("PANEL_PASSWORD not set — copy .env.example to .env.")
         return 2
-    log.info("starting KHP sales bot (state: %s)", STATE_PATH)
+    log.info("starting KHP sales bot v%s (pid %s, state: %s)",
+             VERSION, os.getpid(), STATE_PATH)
+    # v1.2.12: the AI talk layer (Gemini) was removed by user
+    # order — the bot is pure rules. Plain log line, not an error;
+    # GEMINI_API_KEY in the VPS .env is simply never read.
+    log.info("AI talk layer DISABLED (Gemini removed v1.2.12) — "
+             "pure rules only")
     # Startup self-check (v1.2.1): test-connect needs sslocal, and
     # the VPS install leaves it in the venv bin (not on the service
     # PATH). Log where it was found — or an ERROR when it is missing,

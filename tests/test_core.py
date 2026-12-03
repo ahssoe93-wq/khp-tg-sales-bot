@@ -420,8 +420,9 @@ class TestFreshPlan111(unittest.TestCase):
         cust = {"name": "Test", "form": None}
         action, replies, _ = core.decide(
             cust, {"unknown"}, None, None, None, {})
-        # v1.2.5: the fallback is now the "ai_reply" action (handlers
-        # try Gemini first, then send this same dictated text).
+        # v1.2.5: the fallback is the "ai_reply" action (v1.2.12:
+        # handlers send this same dictated text verbatim — Gemini
+        # removed, no AI call).
         self.assertEqual(action, "ai_reply")
         self.assertIn("ဝယ်မလား", replies[0])
         self.assertNotIn("ဘယ်နှစ်လယူမလဲ", replies[0])
@@ -962,8 +963,9 @@ class TestDecideV12(unittest.TestCase):
         cust = {"name": "Test", "form": None}
         action, replies, _p = core.decide(
             cust, {"unknown"}, 1, "SG", None, {"awaiting_slip": True})
-        # v1.2.5: the fallback is now the "ai_reply" action (handlers
-        # try Gemini first, then send this same dictated text).
+        # v1.2.5: the fallback is the "ai_reply" action (v1.2.12:
+        # handlers send this same dictated text verbatim — Gemini
+        # removed, no AI call).
         self.assertEqual(action, "ai_reply")
         self.assertNotIn("1 လ (SG)", replies[0])
         self.assertNotIn("slip လေး ပို့ပေးပါဗျ", replies[0])
@@ -1420,8 +1422,9 @@ class TestStalePlanV121(unittest.TestCase):
         action, replies, _ = core.decide(
             cust, {"unknown"}, 3, "SG", None,
             {"awaiting_slip": True, "slip_verified": True})
-        # v1.2.5: the fallback is now the "ai_reply" action (handlers
-        # try Gemini first, then send this same dictated text).
+        # v1.2.5: the fallback is the "ai_reply" action (v1.2.12:
+        # handlers send this same dictated text verbatim — Gemini
+        # removed, no AI call).
         self.assertEqual(action, "ai_reply")
         self.assertNotIn("3 လ (SG)", replies[0])
         self.assertNotIn("slip လေး ပို့ပေးပါဗျ", replies[0])
@@ -1677,3 +1680,166 @@ class TestV1211(unittest.TestCase):
         action, replies, _p = self._decide({"cant_find"})
         self.assertEqual(action, "reply_only")
         self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", replies[0])
+
+
+class TestTxnCountsV1212(unittest.TestCase):
+    """v1.2.12 — the fraud registry must LOAD, loudly. Live
+    2026-12-04 00:54: a fourth key for one payment, and the seed
+    path was never proven wrong — it was the /ok approval path
+    that skipped the check. The boot check makes a missing seed
+    LOUD instead of silent."""
+
+    def test_seed_loads_from_other_cwd(self):
+        # The seed path is resolved from the repo file, not the
+        # working directory — the VPS runs from /opt/khp-sales-bot
+        # and the tests from the repo root; both must find it.
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        old = os.getcwd()
+        try:
+            os.chdir(tmp)
+            counts = core.txn_counts({"issued_keys": []})
+        finally:
+            os.chdir(old)
+        self.assertTrue(counts["seed_ok"])
+        self.assertEqual(counts["seed"], 148)
+        self.assertIn("01004354071028280707",
+                      core.used_txns({"issued_keys": []}))
+
+    def test_missing_seed_reports_error(self):
+        old = core.USED_TXNS_SEED_PATH
+        try:
+            core.USED_TXNS_SEED_PATH = "/nonexistent/seed.json"
+            txns, err = core.load_txn_file(core.USED_TXNS_SEED_PATH)
+            self.assertEqual(txns, set())
+            self.assertEqual(err, "missing")
+            counts = core.txn_counts({"issued_keys": []})
+            self.assertFalse(counts["seed_ok"])
+            self.assertIsNone(counts["seed"])
+            self.assertEqual(counts["seed_error"], "missing")
+        finally:
+            core.USED_TXNS_SEED_PATH = old
+
+    def test_corrupt_seed_reports_error(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", delete=False) as fh:
+            fh.write("{not json")
+            path = fh.name
+        old = core.USED_TXNS_SEED_PATH
+        try:
+            core.USED_TXNS_SEED_PATH = path
+            txns, err = core.load_txn_file(path)
+            self.assertEqual(txns, set())
+            self.assertTrue(err.startswith("unreadable"))
+            self.assertFalse(
+                core.txn_counts({"issued_keys": []})["seed_ok"])
+        finally:
+            core.USED_TXNS_SEED_PATH = old
+            os.unlink(path)
+
+    def test_missing_runtime_is_not_seed_error(self):
+        old = core.USED_TXNS_PATH
+        try:
+            core.USED_TXNS_PATH = "/nonexistent/used.json"
+            counts = core.txn_counts({"issued_keys": []})
+            self.assertTrue(counts["seed_ok"])
+            self.assertIsNone(counts["runtime"])
+        finally:
+            core.USED_TXNS_PATH = old
+
+    def test_used_txns_never_raises_on_bad_seed(self):
+        old = core.USED_TXNS_SEED_PATH
+        try:
+            core.USED_TXNS_SEED_PATH = "/nonexistent/seed.json"
+            # Still returns the runtime txns — the bot must not
+            # crash on a bad file (the boot check reports it).
+            self.assertIn("01004354071013373137",
+                          core.used_txns({"issued_keys": []}))
+        finally:
+            core.USED_TXNS_SEED_PATH = old
+
+
+class TestCheckSlipFraudV1212(unittest.TestCase):
+    """v1.2.12 — the ONE fraud verdict every issue path must pass
+    through, including /ok."""
+
+    KNOWN = "01004354071028280707"  # Kyaw Myo Lynn, in the seed
+
+    def _used(self):
+        return core.used_txns({"issued_keys": []})
+
+    def _ocr(self, raw_text, recipient="U Aung Hein Soe", **kw):
+        d = {"amount_ks": 10000, "date": "03/12/2026",
+             "recipient": recipient, "raw_text": raw_text,
+             "confident": True, "qr_text": None, "qr_check": "none",
+             "qr_date": None, "qr_date_mismatch": False,
+             "qr_expired": False}
+        d.update(kw)
+        return d
+
+    def test_reused_exact(self):
+        verdict, detail = core.check_slip_fraud(
+            self._ocr(self.KNOWN), self._used())
+        self.assertEqual(verdict, "reused")
+        self.assertEqual(detail, self.KNOWN)
+
+    def test_reused_fragment(self):
+        # The 23:31 live fragments — a fragment IS the payment.
+        verdict, detail = core.check_slip_fraud(
+            self._ocr("0100435407 1028280707"), self._used())
+        self.assertEqual(verdict, "reused")
+        self.assertEqual(detail, self.KNOWN)
+
+    def test_reused_from_stored_txns_only(self):
+        # The /ok path only ever sees the stripped ocr (no
+        # raw_text/qr_text) — the stored txns must still catch it.
+        ocr = {"amount_ks": 10000, "date": "03/12/2026",
+               "recipient": "U Aung Hein Soe", "confident": True,
+               "qr_text": None, "qr_check": "none",
+               "qr_date": None, "qr_date_mismatch": False,
+               "qr_expired": False,
+               "txns": ["0100435407", "1028280707"],
+               "txn": "0100435407", "txn_complete": None}
+        verdict, detail = core.check_slip_fraud(ocr, self._used())
+        self.assertEqual(verdict, "reused")
+        self.assertEqual(detail, self.KNOWN)
+
+    def test_near_match_is_suspicion_not_reuse(self):
+        verdict, detail = core.check_slip_fraud(
+            self._ocr("01004354071028280708"), self._used())
+        self.assertEqual(verdict, "near")
+        self.assertEqual(detail, self.KNOWN)
+
+    def test_no_txn_fragments_only_fresh(self):
+        # Fragments of a FRESH txn: no complete txn, no reuse —
+        # suspicion, never auto-issue.
+        verdict, detail = core.check_slip_fraud(
+            self._ocr("0100999888 7777666555"), self._used())
+        self.assertEqual(verdict, "no_txn")
+        self.assertIn("0100999888", detail)
+
+    def test_no_txn_nothing_extracted(self):
+        verdict, detail = core.check_slip_fraud(
+            self._ocr("KBZPay E-Receipt -10,000.00 Ks"), self._used())
+        self.assertEqual(verdict, "no_txn")
+
+    def test_qr_mismatch(self):
+        verdict, _d = core.check_slip_fraud(
+            self._ocr("01009998887776665555", qr_check="mismatch"),
+            self._used())
+        self.assertEqual(verdict, "qr_mismatch")
+
+    def test_qr_expired(self):
+        verdict, detail = core.check_slip_fraud(
+            self._ocr("01009998887776665555", qr_expired=True,
+                      qr_exp_date="02/01/2027"),
+            self._used())
+        self.assertEqual(verdict, "qr_expired")
+        self.assertEqual(detail, "02/01/2027")
+
+    def test_fresh_slip_is_ok(self):
+        verdict, detail = core.check_slip_fraud(
+            self._ocr("01009998887776665555"), self._used())
+        self.assertEqual(verdict, "ok")
+        self.assertEqual(detail, "")

@@ -9,10 +9,16 @@ Rules mirrored from the sales loop:
 - Send ONLY the key link, then a thank-you. Pin the key message.
 - React ❤️ to customer messages. Never use 👍.
 - Burmese, warm and polite, "ကျွန်တော်" never "ငါ".
-- AI talk layer (Gemini, v1.2.5) answers PURE-unknown messages
-  only — key issue, swap, prices, slips, credit, troubleshooting
-  and trials stay rule-based and never reach the AI. The dictated
-  fallback is the safety net when the AI is unavailable.
+- AI talk layer REMOVED in v1.2.12 (user order 2026-12-04
+  ~01:05: "Gemini ဖြုတ်ပေးတော့" — since Gemini, everything
+  went wrong). The bot is pure rules again, like before
+  v1.2.5: a PURE-unknown message gets the dictated fallback
+  verbatim, and an off-topic message mid-buy gets a brief ack
+  + the pending question re-asked once. NO Gemini API call
+  is made anywhere; GEMINI_API_KEY is unread and unused.
+  The decide() actions are still named "ai_reply" /
+  "ai_reply_then_ask" for history — they now mean
+  "pure-unknown" / "pure-unknown mid-buy", answered by rules.
 - Times in Myanmar 12-hour (မနက်/နေ့လယ်/ညနေ/ည), never 24-hour.
 - A down server is "being UPDATED" — never "down/broken" to customers.
 - Never log full key links or passwords (tags only).
@@ -22,17 +28,17 @@ import datetime
 import logging
 import os
 import re
+import time
 
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, Update)
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from . import panels, state as state_mod
-from .ai_talk import MAX_HISTORY_TURNS, ai_reply
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
-                     PLANS, TRIAL_LINKS)
-from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, classify,
-                         classify_photo,
+                     PLANS, TRIAL_LINKS, VERSION)
+from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
+                         classify, classify_photo,
                          clean_tag_name, count_escalations_today, decide,
                          detect_months, detect_server, detect_server_latest,
                          detect_unavailable_server, extract_key_name,
@@ -44,7 +50,7 @@ from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, classify,
                          record_used_txn, slip_txn_sets, slip_txns,
                          swap_thank_you,
                          thank_you, credit_thank_you, server_down_message,
-                         server_fixed_message, used_txns,
+                         server_fixed_message, txn_counts, used_txns,
                          qr_tid)
 
 log = logging.getLogger("khp_bot")
@@ -164,9 +170,62 @@ async def _send_key(context, chat_id, link):
 
 
 # ---------------------------------------------------------------- buy flow
+async def _refuse_fraud_issue(update, context, st, user, customer,
+                              slip_ocr, verdict, detail, cands,
+                              already_pending=False):
+    """Refuse a proven-fraud slip at issue time (v1.2.12). The
+    customer gets the EXACT reason; the owner gets an alert. When
+    the slip is already pending (the /ok path), no NEW pending
+    entry is made — the owner is deciding on it right now.
+    Returns (False, verdict) so cmd_ok can drop the pending as
+    decided instead of leaving it open."""
+    reasons = {
+        "reused": (
+            f"REUSED TXN {detail} (extracted "
+            f"{','.join(sorted(cands))})",
+            "ဒီ slip နံပါတ်လေးနဲ့ ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ — "
+            "slip အသစ်လေး ပို့ပေးပါဗျ 🙏",
+            "fraud_reused"),
+        "qr_mismatch": (
+            "QR TXN MISMATCH",
+            "QR နံပါတ် မကိုက်ဘူးဗျ — slip ပုံအပြည့်လေး "
+            "ပြန်ပို့ပေးပါဗျ 🙏",
+            "fraud_mismatch"),
+        "qr_date_mismatch": (
+            "QR DATE MISMATCH",
+            "QR ရက်စွဲနဲ့ ပုံပေါ်က ရက်စွဲ မကိုက်ဘူးဗျ — "
+            "slip အသစ်လေး ပြန်ပို့ပေးပါဗျ 🙏",
+            "fraud_date_mismatch"),
+        "qr_expired": (
+            f"EXPIRED QR (exp {detail})",
+            "QR သက်တမ်းကုန်နေပါတယ်ဗျ — slip အသစ်လေး "
+            "ပို့ပေးပါဗျ 🙏",
+            "fraud_expired_qr"),
+    }
+    reason, customer_line, kind = reasons[verdict]
+    log.warning("issue refused: %s user %s", reason, user.id)
+    if already_pending:
+        await _send(update, context, customer_line)
+        await _alert_owner(context, st, user.id, customer, kind,
+                           f"/ok ပေးတဲ့ slip ကို ငြင်းလိုက်ပါပြီ — {reason}",
+                           "ဒီ slip ကို /no နဲ့ ပိတ်ပေးပါဗျ — ကီးမထုတ်ပေးပါဘူး")
+    else:
+        await _fraud_reject(update, context, st, user, customer,
+                            slip_ocr, None, kind, reason, customer_line)
+    return False, verdict
+
+
 async def _issue_flow(update, context, st, user, customer, months, server,
-                      slip_ocr=None, is_credit=False):
-    """Create + test-connect + send a key. Returns True on success."""
+                      slip_ocr=None, is_credit=False, already_pending=False):
+    """Create + test-connect + send a key.
+
+    Returns (ok, note): ok True on success; note is "ok" when the
+    slip was clean, "near"/"no_txn" when issued on a warned
+    approval (no complete txn to verify), a fraud verdict
+    ("reused"/"qr_mismatch"/"qr_date_mismatch"/"qr_expired")
+    when refused, or "issue_failed" when the panel/test failed.
+    Callers that ignore the return still get the customer messaged
+    (key, rejection, or escalation) — no slip ever ends silent."""
     pw = PANEL_PASSWORD
     plan = plan_key(customer, months, server, user.id)
     # Every txn candidate the slip carries — the /ok path only has
@@ -198,27 +257,27 @@ async def _issue_flow(update, context, st, user, customer, months, server,
         elif slip_ocr.get("txn"):
             plan["slip_txn"] = slip_ocr["txn"]
     txn = plan.get("slip_txn")
-    # One payment = one key: re-check the txn right before issuing.
-    # (v1.2.11: fragment-aware, over EVERY extracted candidate — a
-    # fragment of a known txn IS that payment. The old check tested
-    # only the single chosen txn with an exact match, so a fragment
-    # sailed through both here and at the photo gate.)
-    matched = find_reused(cands, used_txns(st)) if cands else set()
-    if matched:
-        known = best_reused(cands, used_txns(st))
-        await _send(update, context,
-                    "ဒီ slip လေးနဲ့ ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ — "
-                    "စစ်ဆေးနေပါတယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ 🙏")
-        await _escalate(update, context, st, user, customer,
-                        f"DUPLICATE TXN at issue time: {known} "
-                        f"(extracted {','.join(sorted(cands))})",
-                        slip_ocr=slip_ocr)
-        await _alert_owner(context, st, user.id, customer,
-                           "dup_txn",
-                           f"slip နံပါတ် {known} နဲ့ ကီးထုတ်ပြီးသား",
-                           "ဝယ်သူကို စစ်ပေးနေတယ်လို့ ပြောပြီး /pending ထဲ "
-                           "ထည့်ထားပါတယ်ဗျ")
-        return False
+    # FRAUD CHOKE POINT (v1.2.12): EVERY issue path — on_photo
+    # gate 7, /ok, held-slip completion — runs the FULL fraud
+    # verdict here. The old check tested only a single txn with an
+    # exact match, and SKIPPED the check entirely when the slip
+    # carried no txn (`if txn and ...` in v1.2.10, `if cands else
+    # set()` in v1.2.11). Live 2026-12-04 00:54: gate (6)
+    # escalated a slip with no usable txn ("checking"), and the
+    # approval then issued a fourth key for that one payment —
+    # zero fraud checking on the approval path. Hard verdicts can
+    # NEVER be overridden by any approval; soft verdicts (near /
+    # no_txn) may be, but only with a loud warning to the owner
+    # (see cmd_ok) — the owner's vision is the verification there.
+    verdict = "ok"
+    if slip_ocr is not None:
+        verdict, detail = check_slip_fraud(slip_ocr, used_txns(st))
+        if verdict in ("reused", "qr_mismatch", "qr_date_mismatch",
+                       "qr_expired"):
+            return await _refuse_fraud_issue(
+                update, context, st, user, customer, slip_ocr,
+                verdict, detail, cands,
+                already_pending=already_pending)
     # The key is sent ONLY when it is created AND test-connected
     # (user 2026-12-03 04:36): no "issuing" promise before that —
     # a failed issue after a promise is a lie the customer sees.
@@ -243,7 +302,7 @@ async def _issue_flow(update, context, st, user, customer, months, server,
                            f"{plan['tag']} ကီးထုတ်မရဘူး — {str(err)[:120]}",
                            "ဝယ်သူကို စစ်ပြီး ပြန်ပို့ပေးမယ်လို့ ပြောပြီး "
                            "/pending ထဲ ထည့်ထားပါတယ်ဗျ")
-        return False
+        return False, "issue_failed"
     key_msg = await _send_key(context, update.effective_chat.id, link)
     try:
         await context.bot.pin_chat_message(
@@ -309,7 +368,7 @@ async def _issue_flow(update, context, st, user, customer, months, server,
         "at": fmt_time_mm(now_mm())})
     state_mod.save(st)
     log.info("issued %s on %s for user %s", plan["tag"], server, user.id)
-    return True
+    return True, verdict
 
 
 def _record_credit(st, user, customer, plan):
@@ -672,13 +731,6 @@ async def cmd_mykeys(update, context):
     await _my_keys(update, context, st, update.effective_user)
 
 
-async def cmd_change(update, context):
-    st = context.bot_data["state"]
-    user = update.effective_user
-    customer = _customer(st, user)
-    await _start_change(update, context, st, user, customer)
-
-
 def _owner_only(func):
     async def wrapper(update, context):
         if not _is_owner(update.effective_user.id):
@@ -686,6 +738,63 @@ def _owner_only(func):
             return
         return await func(update, context)
     return wrapper
+
+
+@_owner_only
+async def cmd_version(update, context):
+    """Owner-only live diagnostics (v1.2.12): which code is actually
+    running, and whether the fraud registry is loaded. A stale
+    process on the VPS (old version after a pull) or a missing seed
+    is visible from the chat alone — no VPS SSH, no terminal."""
+    st = context.bot_data["state"]
+    counts = txn_counts(st)
+    started = context.bot_data.get("started_at")
+    if started:
+        secs = int(time.time() - started)
+        uptime = f"{secs // 3600}နာရီ {secs % 3600 // 60}မိနစ်"
+    else:
+        uptime = "မသိပါ"
+    seed_line = (f"{counts['seed']:,}" if counts["seed"] is not None
+                 else f"❌ မရှိပါ ({counts['seed_error']})")
+    runtime_line = (f"{counts['runtime']:,}"
+                    if counts["runtime"] is not None else "မရှိပါ")
+    await _send(update, context,
+                f"🤖 KHP Sales Bot v{VERSION}\n"
+                f"• seed txns: {seed_line}\n"
+                f"• runtime txns: {runtime_line}\n"
+                f"• state ထဲ ထုတ်ပြီးသား ကီး: {counts['state']}\n"
+                f"• uptime: {uptime}")
+
+
+async def _boot_check(app):
+    """Startup self-check (v1.2.12, runs once via post_init): log
+    the fraud-registry counts, and ALERT the owner at once when
+    the seed is missing or empty — a bot running without the seed
+    has NO reuse protection, and that used to fail silently (live
+    2026-12-04 00:54: a fourth key for one payment)."""
+    st = app.bot_data["state"]
+    counts = txn_counts(st)
+    log.info("boot: bot v%s seed=%s runtime=%s state_keys=%s",
+             VERSION, counts["seed"], counts["runtime"], counts["state"])
+    if not counts["seed_ok"]:
+        log.error("boot: used-txn seed MISSING/EMPTY (%s) — duplicate "
+                  "slips will NOT be caught", counts["seed_error"])
+        try:
+            await app.bot.send_message(
+                chat_id=OWNER_ID,
+                text="🔴 Bot စတင်တာ seed မပါဘူးဗျ — သုံးပြီးသား slip "
+                     f"တွေကို စစ်လို့ မရဘူးဗျ ({counts['seed_error']}) — "
+                     "အလိမ်ခံနိုင်တယ်ဗျ၊ ရောင်းတာ ရပ်ထားပြီး seed ကို "
+                     "စစ်ပေးပါဗျ 🙏")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("boot: owner seed alert failed: %s", exc)
+
+
+async def cmd_change(update, context):
+    st = context.bot_data["state"]
+    user = update.effective_user
+    customer = _customer(st, user)
+    await _start_change(update, context, st, user, customer)
 
 
 @_owner_only
@@ -773,16 +882,54 @@ async def cmd_ok(update, context):
     fake_update = type("U", (), {
         "effective_chat": type("C", (), {"id": p["user_id"]})(),
         "effective_message": None})()
-    ok = await _issue_flow(fake_update, context, st,
-                           type("U", (), {"id": p["user_id"]})(),
-                           customer, months, server,
-                           slip_ocr=p.get("ocr"))
+    # The fraud verdict BEFORE issuing (v1.2.12): a near-match or
+    # no-txn slip is issued on the owner's vision alone — the
+    # approval must carry a loud warning, because the reuse check
+    # could not prove the slip fresh. (Computed here, because
+    # after a successful issue the txn is recorded and a fresh
+    # check would call the same slip "reused".)
+    pre_verdict, pre_detail = check_slip_fraud(
+        p.get("ocr") or {}, used_txns(st))
+    ok, note = await _issue_flow(fake_update, context, st,
+                                 type("U", (), {"id": p["user_id"]})(),
+                                 customer, months, server,
+                                 slip_ocr=p.get("ocr"),
+                                 already_pending=True)
     if ok:
         st["pending_slips"] = [x for x in st["pending_slips"]
                                if x["id"] != pid]
         _clear_flow(st, p["user_id"])
         state_mod.save(st)
-        await _send(update, context, f"✅ Slip #{pid} — ကီးထုတ်ပေးလိုက်ပြီဗျ။")
+        reply = f"✅ Slip #{pid} — ကီးထုတ်ပေးလိုက်ပြီဗျ။"
+        if pre_verdict == "near":
+            reply += (
+                f"\n\n⚠️ သတိပေးချက် — ဒီ slip ရဲ့ နံပါတ်က သုံးပြီးသား "
+                f"slip နံပါတ် {pre_detail} နဲ့ ၁-၂ လုံးပဲ ကွာတယ်ဗျ — "
+                f"OCR မှားဖတ်တာလည်း ဖြစ်နိုင်သလို၊ slip အဟောင်း "
+                f"ပြန်ပို့တာလည်း ဖြစ်နိုင်တယ်ဗျ။ ပိုင်ရှင် ကိုယ်တိုင် "
+                f"စစ်ပြီးမှ အတည်ပြုခဲ့တာမို့ ထုတ်ပေးလိုက်ပါပြီဗျ။")
+        elif pre_verdict == "no_txn":
+            reply += (
+                "\n\n⚠️ သတိပေးချက် — ဒီ slip မှာ txn နံပါတ် စစ်လို့ "
+                "မရခဲ့ဘူးဗျ (NO TXN) — ကီးထုတ်ပေးလိုက်ပြီ၊ ဒါပေမယ့် "
+                "ဒီ slip ပြန်ပို့ရင် bot က အဟောင်းမှန်း မသိနိုင်ဘူးဗျ — "
+                "ပိုင်ရှင် ကိုယ်တိုင် စစ်ပြီးမှ အတည်ပြုခဲ့တာမို့ "
+                "ထုတ်ပေးလိုက်ပါပြီဗျ။")
+        await _send(update, context, reply)
+    elif note in ("reused", "qr_mismatch", "qr_date_mismatch",
+                  "qr_expired"):
+        # Proven fraud — the approval is REFUSED, never overridden.
+        # Decided: drop the pending and count it rejected.
+        log_escalation(p.get("reason", ""), "rejected",
+                       os.path.dirname(state_mod.STATE_PATH))
+        st["pending_slips"] = [x for x in st["pending_slips"]
+                               if x["id"] != pid]
+        _clear_flow(st, p["user_id"])
+        state_mod.save(st)
+        await _send(
+            update, context,
+            f"❌ Slip #{pid} — လိမ်တဲ့ slip ဖြစ်နေလို့ ကီးမထုတ်ပေးပါဘူးဗျ "
+            f"({note}) — ဝယ်သူကို အကြောင်းကြားပြီးပါပြီဗျ။")
     else:
         await _send(update, context, f"❌ Slip #{pid} — ကီးထုတ်မရဘူးဗျ။")
 
@@ -1112,49 +1259,14 @@ HONEST_CHECKING_LINE = (
     "အတည်ပြုပြီးတာနဲ့ ကီးလေး ချက်ချင်း ပို့ပေးပါ့မယ်ဗျ။ ခနလေး စောင့်ပေးပါနော်။")
 
 
-# Brief acknowledgment used when the AI call fails while a buy
-# choice is pending (v1.2.10, live 2026-12-03 23:16-23:17): the
-# generic "don't understand" fallback must NEVER answer a customer
-# who is mid-buy — it reads as if the bot forgot the conversation.
-# A short ack + the pending question re-asked once is the honest
-# failure mode; the flow state is kept.
-MID_FLOW_AI_FAIL_ACK = "ဟုတ်ကဲ့ဗျ 😊"
-
-
-async def _ai_answer_or_none(st, customer, text):
-    """Try the Gemini talk layer; return the reply, or None when the
-    AI is unavailable (no key set, API error, timeout, unsafe
-    reply). Never raises. The last few turns live in
-    customer["talk_history"] (max 3, text only, capped per turn —
-    v1.2.7, was 6: the prompt is the speed cost) so the AI sees
-    context. The AI call runs in a thread (run_in_executor, not
-    to_thread — the VPS Python may be 3.8, where to_thread does
-    not exist). History is recorded exactly as before — the user
-    turn always, the bot turn only when the AI answered (a failed
-    call leaves no bot turn behind)."""
-    history = [t for t in (customer.get("talk_history") or [])
-               if isinstance(t, dict)][-MAX_HISTORY_TURNS:]
-    reply = None
-    try:
-        loop = asyncio.get_running_loop()
-        reply = await loop.run_in_executor(None, ai_reply, text, history)
-    except Exception:
-        reply = None
-    history = history + [{"role": "user", "text": (text or "")[:500]}]
-    if reply:
-        history.append({"role": "bot", "text": reply[:500]})
-    customer["talk_history"] = history[-MAX_HISTORY_TURNS:]
-    return reply
-
-
-async def _ai_answer(st, customer, text, fallback):
-    """Try the Gemini talk layer for a pure-unknown message; fall
-    back to the dictated wording when the AI is unavailable. Never
-    raises. Used ONLY where no buy choice is pending — the generic
-    fallback is the safety net there and nowhere else (v1.2.10:
-    a mid-flow AI failure never gets the fallback)."""
-    reply = await _ai_answer_or_none(st, customer, text)
-    return reply or fallback
+# Brief acknowledgment for an off-topic message while a buy
+# choice is pending (v1.2.6, live test 2026-12-03 21:54; made
+# the ONLY path in v1.2.12 when Gemini was removed): the generic
+# "don't understand" fallback must NEVER answer a customer who
+# is mid-buy — it reads as if the bot forgot the conversation.
+# A short ack + the pending question re-asked once is the answer;
+# the flow state is kept.
+MID_FLOW_ACK = "ဟုတ်ကဲ့ဗျ 😊"
 
 
 async def _answer_while_waiting(update, context, st, user, customer,
@@ -1180,10 +1292,9 @@ async def _answer_while_waiting(update, context, st, user, customer,
     action, replies, _hint = decide(customer, intents, months, server,
                                     None, ctx)
     if action == "ai_reply":
-        # Pure unknown while waiting: try the AI talk layer, fall
-        # back to the dictated wording — same as the main path.
-        await _send(update, context, await _ai_answer(
-            st, customer, text, replies[0] if replies else ""))
+        # Pure unknown while waiting (v1.2.12, Gemini removed):
+        # the dictated fallback verbatim — no AI call is made.
+        await _send(update, context, replies[0] if replies else "")
         state_mod.save(st)
         return True
     if action == "ai_reply_then_ask":
@@ -1545,24 +1656,17 @@ async def on_text(update, context):
         else:
             await _start_change(update, context, st, user, customer)
     elif action == "ai_reply":
-        # Pure unknown: the AI talk layer answers in natural
-        # Burmese; the dictated fallback is the safety net.
-        await _send(update, context, await _ai_answer(
-            st, customer, text, replies[0] if replies else ""))
+        # Pure unknown (v1.2.12, Gemini removed): the dictated
+        # fallback verbatim — no AI call is made anywhere.
+        await _send(update, context, replies[0] if replies else "")
     elif action == "ai_reply_then_ask":
         # Off-topic while a buy choice (server/months) is pending
-        # (v1.2.6, live test 2026-12-03 21:54): answer the question
-        # through the AI talk layer first, then re-ask the pending
-        # question ONCE. The flow state is kept — expecting is not
-        # touched by this action (see the tracking below), so the
-        # next valid choice still completes the plan.
-        # (v1.2.10, live 2026-12-03 23:16: when the AI call FAILS
-        # here, the generic "don't understand" fallback must NEVER
-        # be sent — a customer mid-buy gets a brief ack instead,
-        # then the pending question once. The fallback is only for
-        # no-pending-question + no-rule-matched + AI-failed.)
-        ai_text = await _ai_answer_or_none(st, customer, text)
-        await _send(update, context, ai_text or MID_FLOW_AI_FAIL_ACK)
+        # (v1.2.6, live test 2026-12-03 21:54; the ONLY path since
+        # v1.2.12, Gemini removed): a brief ack, then the pending
+        # question re-asked ONCE. The flow state is kept — expecting
+        # is not touched by this action (see the tracking below), so
+        # the next valid choice still completes the plan.
+        await _send(update, context, MID_FLOW_ACK)
         if len(replies) > 1 and replies[1]:
             await _send(update, context, replies[1])
     elif action == "reply_then_ask":
@@ -2281,10 +2385,13 @@ async def on_error(update, context):
 def build_app():
     from telegram.ext import ApplicationBuilder
     from .config import BOT_TOKEN
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (ApplicationBuilder().token(BOT_TOKEN)
+           .post_init(_boot_check).build())
     app.bot_data["state"] = state_mod.load()
+    app.bot_data["started_at"] = time.time()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CommandHandler("mykeys", cmd_mykeys))
     app.add_handler(CommandHandler("change", cmd_change))
     app.add_handler(CommandHandler("sales", cmd_sales))

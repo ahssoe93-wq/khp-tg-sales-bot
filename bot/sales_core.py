@@ -396,23 +396,63 @@ def _qr_payload(qr_text):
     return None
 
 
+def load_txn_file(path):
+    """Load one used-txn record file.
+
+    Returns (txns:set[str], error:str|None). The error is LOUD by
+    design — callers that must never crash (used_txns) ignore it,
+    but the boot self-check reports it to the owner. A missing or
+    unreadable SEED used to fail silently, so a live bot could run
+    for days with no reuse protection and nobody would know
+    (live 2026-12-04 00:54: a fourth key for one payment)."""
+    try:
+        if not os.path.exists(path):
+            return set(), "missing"
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return {str(t) for t in data}, None
+        if isinstance(data, list):
+            return {str(t) for t in data}, None
+        return set(), f"unexpected format ({type(data).__name__})"
+    except Exception as exc:  # noqa: BLE001
+        return set(), f"unreadable: {exc}"
+
+
+def txn_counts(state):
+    """How many txns each source holds — the boot self-check and
+    /version report this. seed=None means the seed file is missing
+    or unreadable (seed_ok False); the runtime file missing just
+    means a fresh install (runtime None, not an error)."""
+    seed, seed_err = load_txn_file(USED_TXNS_SEED_PATH)
+    runtime, runtime_err = load_txn_file(USED_TXNS_PATH)
+    return {
+        "seed": len(seed) if seed_err is None else None,
+        "seed_ok": seed_err is None and len(seed) > 0,
+        "seed_error": seed_err if seed_err is not None
+        else ("empty" if len(seed) == 0 else None),
+        "runtime": len(runtime) if runtime_err is None else None,
+        "runtime_error": runtime_err,
+        "state": sum(1 for k in state.get("issued_keys", [])
+                     if k.get("txn")),
+    }
+
+
 def used_txns(state):
     """Txn numbers that already paid for a key: issued_keys plus the
     durable used-txn record (data/used_txns.json) plus the seeded
     manual-sales record (data/used_txns_seed.json — 148 txns from
     the manual loop, v1.2.9). The record grows with every new paid
-    txn (appended at issue time)."""
+    txn (appended at issue time). Never raises — a bad file just
+    contributes nothing (see load_txn_file / txn_counts for the
+    loud version the boot check uses)."""
     out = set()
     for k in state.get("issued_keys", []):
         if k.get("txn"):
             out.add(str(k["txn"]))
     for path in (USED_TXNS_PATH, USED_TXNS_SEED_PATH):
-        try:
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as fh:
-                    out |= {str(t) for t in json.load(fh)}
-        except Exception:
-            pass
+        txns, _err = load_txn_file(path)
+        out |= txns
     return out
 
 
@@ -667,6 +707,69 @@ def find_near(candidates, used, max_dist=2):
             if len(u) == len(c) and _hamming(c, u) <= max_dist:
                 out.add(u)
     return out
+
+
+def slip_candidates(ocr):
+    """Every txn number a slip OCR dict carries: the QR tid and OCR
+    runs from the live text, plus the stored txn/txns a pending or
+    held slip keeps after raw_text/qr_text were stripped (v1.2.9 /
+    v1.2.11). The /ok path only ever sees the stored ones — without
+    them its reuse check is vacuous."""
+    qr, oc = slip_txns(ocr or {})
+    out = set(qr) | set(oc)
+    if (ocr or {}).get("txn"):
+        out.add(str(ocr["txn"]))
+    for t in (ocr or {}).get("txns") or []:
+        out.add(str(t))
+    return out
+
+
+def check_slip_fraud(ocr, used):
+    """The ONE fraud verdict for a slip, used by every issue path
+    (on_photo gate 7, /ok, held-slip completion) — no path may
+    issue a key without passing through it.
+
+    Returns (verdict, detail):
+    - "ok" — no fraud signal; a complete txn is present.
+    - "reused" — a candidate IS a used txn (exact or fragment);
+      detail is the known txn. DEFINITIVE: never issue, any path.
+    - "qr_mismatch" / "qr_date_mismatch" / "qr_expired" — the
+      QR contradicts the printed slip. DEFINITIVE: never issue.
+    - "near" — a candidate is within 2 digits of a used txn;
+      detail is the known txn. SUSPICION only: the owner may
+      still /ok it after vision check, but it must never
+      auto-issue and the approval must be warned.
+    - "no_txn" — no COMPLETE txn number anywhere; detail is the
+      fragments found ("" when nothing at all). SUSPICION only:
+      same treatment as "near" — the reuse check could not run,
+      so the owner approves on vision alone, warned.
+
+    Live 2026-12-04 00:54: gate (6) escalated a slip whose OCR
+    carried no usable txn ("checking"), and /ok then issued a
+    fourth key for that one payment — because the old issue-time
+    re-check was `if txn and txn in used` (v1.2.10) / skipped
+    entirely when no candidates existed (v1.2.11), so a no-txn
+    slip sailed through with ZERO fraud checking. The hard
+    verdicts above can no longer be overridden by any approval;
+    the soft ones can, but only with a loud warning."""
+    ocr = ocr or {}
+    if ocr.get("qr_expired"):
+        return "qr_expired", str(ocr.get("qr_exp_date") or "")
+    cands = slip_candidates(ocr)
+    reused = find_reused(cands, used)
+    if reused:
+        return "reused", str(best_reused(cands, used))
+    if ocr.get("qr_check") == "mismatch":
+        return "qr_mismatch", ""
+    if ocr.get("qr_date_mismatch"):
+        return "qr_date_mismatch", ""
+    near = find_near(cands, used)
+    if near:
+        return "near", str(sorted(near)[0])
+    complete, fragments = slip_txn_sets(ocr)
+    if not complete:
+        return "no_txn", ",".join(sorted(fragments))
+    return "ok", ""
 
 
 def decode_qr(path):
@@ -1342,14 +1445,17 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
       reply_then_ask / trial_keys / none.
     trial_keys (v1.2.11): the bot's OWN trial keys — handlers send
     TRIAL_LINKS as code blocks. Never a pointer to an auto-reply.
-    ai_reply (v1.2.5): the pure-unknown fallback — handlers try the
-    Gemini talk layer first and send replies[0] (the dictated
-    fallback) when the AI is unavailable. plan_hint = (months, server)
+    ai_reply (v1.2.5, pure rules since v1.2.12 — Gemini REMOVED
+    2026-12-04 by user order): the pure-unknown fallback — handlers
+    send replies[0] (the dictated fallback) verbatim, no AI call.
+    The action name is historical. plan_hint = (months, server)
     when an issue/swap is decided.
-    ai_reply_then_ask (v1.2.6): pure-unknown while a buy choice
-    (server/months) is pending — handlers send the AI answer first,
-    then replies[1] (the pending question) once. replies[0] is the
-    dictated fallback (AI safety net). The buy-flow state is kept.
+    ai_reply_then_ask (v1.2.6, pure rules since v1.2.12): pure-
+    unknown while a buy choice (server/months) is pending —
+    handlers send a brief ack, then replies[1] (the pending
+    question) once. replies[0] is the dictated fallback, used
+    only when no buy choice is pending. The buy-flow state is
+    kept.
     reply_then_ask (v1.2.10): the RULE-based twin — a real question
     (payment methods) while a buy choice is pending. handlers send
     replies[0] (the rule answer) first, then replies[1] (the pending
@@ -1969,10 +2075,10 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # rotating fallback is replaced by the user's exact wording.
         # form ko/ma -> that address; no form -> the dictated
         # "အစ်ကို/အစ်မ" verbatim.)
-        # (v1.2.5: the action is "ai_reply" — handlers try the
-        # Gemini talk layer first and send this exact text when the
-        # AI is unavailable. The text itself is unchanged: the
-        # dictated fallback is still the safety net, never rotated.)
+        # (v1.2.5: the action is "ai_reply" — since v1.2.12 the
+        # handlers send this exact text verbatim, no AI call: the
+        # dictated fallback is the answer, never a safety net. The
+        # text itself is unchanged.)
         addr = f if f else "အစ်ကို/အစ်မ"
         fallback = (f"ဟုတ် {addr} ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
                     f"ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
@@ -1982,10 +2088,11 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
             # (v1.2.6, live test 2026-12-03 21:54: an off-topic
             # question while a buy choice is pending got the bare
             # re-prompt with no answer — "ဗိုလ်ချုပ်အောင်ဆန်းကိုသိလား"
-            # got only "ဘယ်နှစ်လယူမလဲနော်". Now the AI answers
-            # first, then the pending question is re-asked once.
-            # replies[0] is the dictated fallback (AI safety net),
-            # replies[1] is the pending question.)
+            # got only "ဘယ်နှစ်လယူမလဲနော်". Since v1.2.12 the
+            # handler sends a brief ack first, then the pending
+            # question re-asked once (Gemini removed — no AI call).
+            # replies[0] is the dictated fallback, replies[1] is
+            # the pending question.)
             return ("ai_reply_then_ask",
                     [fallback,
                      f"{head}၊ ဆာဗာလေး ရွေးပေးပါဗျ — SG / JP / TH 😊"],

@@ -30,6 +30,26 @@ FAKE_LINK = ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0cGFzc3dvcmQ"
              "@khp-pre8s.hi-hi.giize.com:1081#SG-Test__3_1_2027")
 
 
+def _no_gemini():
+    """Tripwire (v1.2.12, Gemini removed): fail the test if ANY code
+    tries an HTTP call to generativelanguage.googleapis.com. Other
+    URLs (e.g. the Marzban panel API in panels.py) pass through to
+    the real urlopen untouched. Use as `with _no_gemini():` wherever
+    the old tests used `mock.patch("bot.handlers.ai_reply")`."""
+    import urllib.request
+
+    real_urlopen = urllib.request.urlopen
+
+    def _guard(url, *args, **kwargs):
+        target = getattr(url, "full_url", None) or str(url)
+        if "generativelanguage.googleapis.com" in target:
+            raise AssertionError(
+                "Gemini API called after removal: " + target)
+        return real_urlopen(url, *args, **kwargs)
+
+    return mock.patch("urllib.request.urlopen", _guard)
+
+
 class FakeMessage:
     def __init__(self, text=None, photo=None, message_id=1):
         self.text = text
@@ -1468,9 +1488,8 @@ class TestPaymentAckV1210(FlowTestCase):
         # "ဘာနဲ့ငွေပို့ရမလဲ" — payment details first, pending
         # months question re-asked once, state kept, no AI call.
         handlers._customer(self.st, self.user)["expecting"] = "months"
-        with mock.patch("bot.handlers.ai_reply") as m:
+        with _no_gemini():
             self._text("ဘာနဲ့ငွေပို့ရမလဲ")
-        m.assert_not_called()
         self.assertIn("09763423467", self.bot.sent[-2][1])
         self.assertIn("09668560403", self.bot.sent[-2][1])
         self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[-1][1])
@@ -1480,9 +1499,8 @@ class TestPaymentAckV1210(FlowTestCase):
 
     def test_payment_question_standalone_no_ai_call(self):
         # (a) Standalone payment question: payment details, no AI.
-        with mock.patch("bot.handlers.ai_reply") as m:
+        with _no_gemini():
             self._text("ဘာနဲ့ငွေပို့ရမလဲ")
-        m.assert_not_called()
         self.assertIn("09763423467", self.bot.sent[-1][1])
         self.assertIn("09668560403", self.bot.sent[-1][1])
         self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", self.bot.sent[-1][1])
@@ -1490,9 +1508,8 @@ class TestPaymentAckV1210(FlowTestCase):
     def test_bare_ae_gets_ack_no_ai_call(self):
         # (c) A bare "အေး": short ack, no AI call, no fallback,
         # no buy-flow trigger.
-        with mock.patch("bot.handlers.ai_reply") as m:
+        with _no_gemini():
             self._text("အေး")
-        m.assert_not_called()
         self.assertEqual(len(self.bot.sent), 1)
         reply = self.bot.sent[0][1]
         self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", reply)
@@ -1507,12 +1524,11 @@ class TestPaymentAckV1210(FlowTestCase):
         cust = handlers._customer(self.st, self.user)
         cust["checking_slip"] = True
         update = self._update("ဘာနဲ့ငွေပို့ရမလဲ")
-        with mock.patch("bot.handlers.ai_reply") as m:
+        with _no_gemini():
             answered = asyncio.run(handlers._answer_while_waiting(
                 update, self.ctx, self.st, self.user, cust,
                 {"payment_methods"}, "ဘာနဲ့ငွေပို့ရမလဲ",
                 None, None, None, None))
-        m.assert_not_called()
         self.assertTrue(answered)
         self.assertEqual(len(self.bot.sent), 1)
         self.assertIn("09763423467", self.bot.sent[0][1])
@@ -1632,9 +1648,8 @@ class TestPayShorthandV1211(FlowTestCase):
         for text in ("ဖေး", "pay", "နံပါတ်ပေးပါ"):
             with self.subTest(text=text):
                 self.bot.sent.clear()
-                with mock.patch("bot.handlers.ai_reply") as m:
+                with _no_gemini():
                     self._text(text)
-                m.assert_not_called()
                 self.assertTrue(any("09763423467" in t
                                     and "09668560403" in t
                                     for t in self._customer_texts()))
@@ -1650,9 +1665,8 @@ class TestTrialBotChatV1211(FlowTestCase):
     fallback — a "can't find X" is a request for X itself."""
 
     def test_trial_ask_serves_own_trial_keys(self):
-        with mock.patch("bot.handlers.ai_reply") as m:
+        with _no_gemini():
             self._text("အစမ်းကီးပေးပါ")
-        m.assert_not_called()
         # An actual trial key/link is served (one-tap code blocks).
         self.assertTrue(any("ss://" in t
                             for t in self._customer_texts()))
@@ -1661,12 +1675,252 @@ class TestTrialBotChatV1211(FlowTestCase):
                              for t in self._customer_texts()))
 
     def test_cant_find_auto_reply_serves_trial_keys(self):
-        with mock.patch("bot.handlers.ai_reply") as m:
+        with _no_gemini():
             self._text("auto reply စာမတွေ့ဘူး")
-        m.assert_not_called()
         self.assertTrue(any("ss://" in t
                             for t in self._customer_texts()))
         self.assertFalse(any("နားမလည်လို့ပါခင်ဗျာ" in t
                              for t in self._customer_texts()))
         self.assertFalse(any("auto-reply" in t or "auto reply" in t
                              for t in self._customer_texts()))
+
+
+class TestGeminiRemovedV1212(FlowTestCase):
+    """v1.2.12 (user order 2026-12-04 ~01:05: "Gemini ဖြုတ်ပေးတော့"):
+    the AI talk layer is GONE. No code path may call Gemini — the
+    _no_gemini() tripwire fails the test if any HTTP call to
+    generativelanguage.googleapis.com is attempted. Pure rules only:
+    an unknown message gets the dictated fallback verbatim, and an
+    off-topic message mid-buy gets a brief ack + the pending
+    question re-asked once, state kept."""
+
+    DICTATED = ("ဟုတ် အစ်ကို/အစ်မ ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
+                "ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
+                "တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
+                "မေးလို့ရပါတယ်ခင်ဗျ။")
+
+    def test_unknown_gets_dictated_fallback_no_gemini(self):
+        # (a) Pure unknown, no pending question: the dictated
+        # wording EXACTLY — no Gemini call, no other text.
+        with _no_gemini():
+            self._text("မိုးရွာနေလား")
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(self.bot.sent[0][1], self.DICTATED)
+
+    def test_mid_flow_off_topic_ack_and_reask_no_gemini(self):
+        # (b) Off-topic while months is pending: brief ack, then
+        # the pending question ONCE — never the fallback, state
+        # kept, no Gemini call.
+        handlers._customer(self.st, self.user)["expecting"] = "months"
+        with _no_gemini():
+            self._text("မိုးရွာနေလား")
+        self.assertEqual(len(self.bot.sent), 2)
+        self.assertEqual(self.bot.sent[0][1], "ဟုတ်ကဲ့ဗျ 😊")
+        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[1][1])
+        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ",
+                         " ".join(t for _c, t, _k in self.bot.sent))
+        self.assertEqual(self._customer().get("expecting"), "months")
+
+    def test_unknown_while_waiting_gets_fallback_no_gemini(self):
+        # (c) Pure unknown while a slip is being checked: the
+        # dictated fallback, waiting state untouched, no Gemini.
+        cust = handlers._customer(self.st, self.user)
+        cust["checking_slip"] = True
+        update = self._update("မိုးရွာနေလား")
+        with _no_gemini():
+            answered = asyncio.run(handlers._answer_while_waiting(
+                update, self.ctx, self.st, self.user, cust,
+                {"unknown"}, "မိုးရွာနေလား",
+                None, None, None, None))
+        self.assertTrue(answered)
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(self.bot.sent[0][1], self.DICTATED)
+        self.assertTrue(cust.get("checking_slip"))
+
+    def test_ai_talk_module_gone(self):
+        # (d) The module itself is deleted — no code path can call
+        # it, and handlers no longer expose the AI helpers.
+        with self.assertRaises(ImportError):
+            import bot.ai_talk  # noqa: F401
+        self.assertFalse(hasattr(handlers, "ai_reply"))
+        self.assertFalse(hasattr(handlers, "_ai_answer"))
+        self.assertFalse(hasattr(handlers, "_ai_answer_or_none"))
+
+
+class TestVersionCommandV1212(FlowTestCase):
+    """v1.2.12 (c) — /version: the live state diagnosable from the
+    chat alone, no VPS SSH. Owner-only."""
+
+    def _run_version(self, user):
+        upd = FakeUpdate(user, FakeMessage(text="/version"))
+        asyncio.run(handlers.cmd_version(upd, self.ctx))
+
+    def test_version_owner_gets_counts(self):
+        import time
+        self.ctx.bot_data["started_at"] = time.time() - 3661
+        self._run_version(FakeUser(uid=OWNER_ID, first_name="Owner"))
+        self.assertEqual(len(self.bot.sent), 1)
+        reply = self.bot.sent[0][1]
+        self.assertIn("v1.2.12", reply)
+        self.assertIn("seed txns: 148", reply)
+        self.assertIn("runtime txns: 124", reply)
+        self.assertIn("state ထဲ ထုတ်ပြီးသား ကီး: 0", reply)
+        self.assertIn("1နာရီ 1မိနစ်", reply)
+
+    def test_version_non_owner_refused(self):
+        self._run_version(self.user)
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("ပိုင်ရှင်အတွက်ပါဗျ", self.bot.sent[0][1])
+
+
+class TestBootCheckV1212(FlowTestCase):
+    """v1.2.12 (b) — the boot self-check: a missing seed is LOUD
+    (owner alert at once), not silent. A good seed stays quiet."""
+
+    def _fake_app(self):
+        return type("A", (), {"bot_data": {"state": self.st},
+                              "bot": self.bot})()
+
+    def test_boot_seed_ok_no_alert(self):
+        asyncio.run(handlers._boot_check(self._fake_app()))
+        self.assertEqual(len(self.bot.sent), 0)
+
+    def test_boot_seed_missing_alerts_owner(self):
+        old = sales_core.USED_TXNS_SEED_PATH
+        try:
+            sales_core.USED_TXNS_SEED_PATH = "/nonexistent/seed.json"
+            asyncio.run(handlers._boot_check(self._fake_app()))
+        finally:
+            sales_core.USED_TXNS_SEED_PATH = old
+        self.assertEqual(len(self.bot.sent), 1)
+        chat, text, _k = self.bot.sent[0]
+        self.assertEqual(chat, OWNER_ID)
+        self.assertIn("seed မပါဘူး", text)
+
+
+class TestClearSlipReplayV1212(FlowTestCase):
+    """v1.2.12 (d) — the EXACT 2026-12-04 00:54 live case: the user
+    re-sent the Kyaw Myo Lynn KBZPay slip (txn
+    01004354071028280707) as the CLEAR ORIGINAL photo — QR visible,
+    full txn printed — and the bot issued a FOURTH key for that one
+    payment. Two paths, both must now refuse: the photo path, and
+    the /ok approval path (the proven gap — it skipped the fraud
+    check entirely in v1.2.10/v1.2.11)."""
+
+    KNOWN_TXN = "01004354071028280707"
+
+    def _clear_ocr(self):
+        # What real OCR reads from the clear original: QR decodes,
+        # the full 20-digit txn is printed.
+        return _ocr(10000, confident=True,
+                    qr_text=self.KNOWN_TXN, qr_check="match",
+                    raw_text=("KBZPay\n01004354071028280707\n"
+                              "10,000.00 Ks\nU Aung Hein Soe\n03/12/2026"))
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       side_effect=AssertionError(
+                           "issue_key must never run for a reused slip"))
+    def test_clear_original_replay_rejected(self, _mock_issue):
+        with mock.patch.object(handlers, "ocr_slip",
+                               return_value=self._clear_ocr()):
+            self._photo(SLIP)
+        self.assertFalse(any("<pre>" in t and "ss://" in t
+                             for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertTrue(any("REUSED TXN" in t and self.KNOWN_TXN in t
+                            for t in self._owner_texts()))
+
+    def _seed_reused_pending(self, pid=1):
+        # The pending exactly as _escalate stores it: raw_text /
+        # qr_text stripped, txns / txn / txn_complete carried.
+        self.st["pending_slips"].append({
+            "id": pid, "user_id": self.user.id, "name": "Tester",
+            "reason": "NO TXN EXTRACTED — verify with vision",
+            "ocr": {"amount_ks": 10000, "date": "03/12/2026",
+                    "recipient": "U Aung Hein Soe",
+                    "confident": False, "qr_text": None,
+                    "qr_check": "none", "qr_date": None,
+                    "qr_date_mismatch": False, "qr_expired": False,
+                    "txns": [self.KNOWN_TXN],
+                    "txn": self.KNOWN_TXN,
+                    "txn_complete": self.KNOWN_TXN},
+            "queued_ms": _now_ms()})
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       side_effect=AssertionError(
+                           "issue_key must never run for a reused slip"))
+    def test_ok_on_reused_slip_refused(self, _mock_issue):
+        self._seed_reused_pending()
+        owner = FakeUser(uid=OWNER_ID, first_name="Owner")
+        msg = FakeMessage(text="/ok 1 SG 3")
+        upd = FakeUpdate(owner, msg)
+        upd.message = msg  # cmd_ok reads update.message.text
+        asyncio.run(handlers.cmd_ok(upd, self.ctx))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertEqual(len(self.st["pending_slips"]), 0)
+        self.assertTrue(any("❌ Slip #1" in t and "လိမ်တဲ့ slip" in t
+                            for t in self._owner_texts()))
+        self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+
+
+class TestVerdictAlwaysV1212(FlowTestCase):
+    """v1.2.12 (e) — every slip ends with a verdict message (key /
+    rejection / escalation). Never a dangling "checking" with no
+    follow-up, and no slip is lost untracked — a pending entry
+    exists wherever the owner still has to decide."""
+
+    KNOWN_TXN = "01004354071028280707"
+
+    def _photo_with_ocr(self, ocr):
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+
+    def test_reused_slip_gets_rejection(self):
+        ocr = _ocr(10000, qr_text=self.KNOWN_TXN, qr_check="match",
+                   raw_text="KBZPay\n01004354071028280707\n10,000.00 Ks")
+        self._photo_with_ocr(ocr)
+        self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertFalse(self._customer().get("checking_slip"))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+
+    def test_qr_mismatch_gets_rejection(self):
+        ocr = _ocr(10000, confident=False,
+                   qr_text="01001111111111111111",
+                   raw_text="01002222222222222222",
+                   qr_check="mismatch")
+        self._photo_with_ocr(ocr)
+        self.assertTrue(any("QR နံပါတ် မကိုက်ဘူးဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertFalse(self._customer().get("checking_slip"))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+
+    def test_near_match_gets_checking_then_pending(self):
+        ocr = _ocr(10000, raw_text="01004354071028280708")
+        self._photo_with_ocr(ocr)
+        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+
+    def test_no_txn_gets_checking_then_pending(self):
+        ocr = _ocr(10000, raw_text="0100999888 7777666555")
+        self._photo_with_ocr(ocr)
+        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
+                            for t in self._customer_texts()))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_fresh_slip_gets_key(self, _mock_issue):
+        self._callback("buy:m:3")
+        self._callback("buy:s:SG")
+        ocr = _ocr(10000, raw_text="01009998887776665555")
+        self._photo_with_ocr(ocr)
+        self.assertTrue(any("<pre>" in t and "ss://" in t
+                            for _c, t, _k in self.bot.sent))
+        self.assertEqual(len(self.st["issued_keys"]), 1)
+        self.assertFalse(self._customer().get("checking_slip"))
