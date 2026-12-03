@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI talk layer tests (v1.2.6) — free Gemini, talk only.
+"""AI talk layer tests (v1.2.7) — free Gemini, talk only.
 
 Unit tests use a mocked Gemini transport: no key, no network, no
 real credential anywhere. The live call was verified from this VM
@@ -9,7 +9,10 @@ helper's own generate call; the raw check also showed the model can
 split one reply across several response parts, which _extract_text
 joins). v1.2.6 switched the default from gemini-3.5-flash-lite,
 which stopped answering (no reply within 30s, live fallback on
-"အေးပါ" 2026-12-03 21:50).
+"အေးပါ" 2026-12-03 21:50). v1.2.7 (SPEED): the system prompt is
+cut 769 -> 686 chars and history 6 -> 3 turns — the bot's real
+call with the old prompt took 9.1s live (2026-12-03); the 10s
+timeout stays, and AI failures now log one line (reason + ms).
 
 Handler tests drive handlers.on_text with fake Telegram objects
 (same harness shape as tests/test_flow.py) and mock handlers.ai_reply.
@@ -73,15 +76,89 @@ class TestAiReply(unittest.TestCase):
         self.assertIn("ဖုန်းအသစ်လဲလိုက်လို့",
                       payload["contents"][0]["parts"][0]["text"])
 
-    def test_history_turns_go_in_the_prompt(self):
+    def test_history_is_trimmed_to_three_turns(self):
+        # v1.2.7: the prompt carries the last 3 turns only — the
+        # prompt is the speed cost.
         post = _fake_post(_resp("ရပါတယ်ဗျ 😊"))
-        history = [{"role": "user", "text": "ကီးလေး ဝယ်ချင်တယ်"},
-                   {"role": "bot", "text": "ဘယ်ဆာဗာ ယူမလဲနော်"}]
-        ai_talk.ai_reply("SG ယူမယ်", history, _post=post)
+        history = [{"role": "user", "text": "မေးခွန်း တစ်ခု"},
+                   {"role": "bot", "text": "အဖြေ တစ်ခု"},
+                   {"role": "user", "text": "မေးခွန်း နှစ်ခု"},
+                   {"role": "bot", "text": "အဖြေ နှစ်ခု"},
+                   {"role": "user", "text": "မေးခွန်း သုံးခု"}]
+        ai_talk.ai_reply("မေးခွန်း လေးခု", history, _post=post)
         prompt = post.calls[0][1]["contents"][0]["parts"][0]["text"]
-        self.assertIn("Customer: ကီးလေး ဝယ်ချင်တယ်", prompt)
-        self.assertIn("Bot: ဘယ်ဆာဗာ ယူမလဲနော်", prompt)
-        self.assertIn("Customer: SG ယူမယ်", prompt)
+        self.assertNotIn("မေးခွန်း တစ်ခု", prompt)
+        self.assertNotIn("အဖြေ တစ်ခု", prompt)
+        self.assertIn("မေးခွန်း နှစ်ခု", prompt)
+        self.assertIn("အဖြေ နှစ်ခု", prompt)
+        self.assertIn("မေးခွန်း သုံးခု", prompt)
+        self.assertIn("Customer: မေးခွန်း လေးခု", prompt)
+
+    def test_aye_step_by_step_context_survives_three_turns(self):
+        # Live case (2026-12-03 22:09-22:13): the user asked
+        # "ပြောပြပါ တစ်ဆင့်စီ" then "အေး" — and the AI gave the
+        # steps. With 3 turns the step-by-step request must still
+        # be in the prompt, or "အေး" loses its context.
+        post = _fake_post(_resp("Outline App လေးကို ဦးဆုံး ဖွင့်လိုက်ပါဗျ။"))
+        history = [
+            {"role": "user", "text": "ကီးထည့်မတတ်ဘူး"},
+            {"role": "bot", "text": "Outline App ထဲက '+' ခလုတ်ကို "
+                                    "နှိပ်ပြီး ကီးကို ကူးထည့်လိုက်ရုံပါပဲဗျ။"},
+            {"role": "user", "text": "ပြောပြပါ တစ်ဆင့်စီ"},
+        ]
+        out = ai_talk.ai_reply("အေး", history, _post=post)
+        prompt = post.calls[0][1]["contents"][0]["parts"][0]["text"]
+        self.assertIn("ကီးထည့်မတတ်ဘူး", prompt)
+        self.assertIn("ပြောပြပါ တစ်ဆင့်စီ", prompt)
+        self.assertIn("Customer: အေး", prompt)
+        self.assertEqual(out, "Outline App လေးကို ဦးဆုံး ဖွင့်လိုက်ပါဗျ။")
+
+    def test_system_prompt_covers_what_gb_means(self):
+        # v1.2.7, live test 2026-12-03 22:16: "400GB က ဘာလဲ
+        # အင်တာနက် Free သုံးရတာလား" got a trial-keys answer
+        # instead of an answer. The AI rules must say plainly:
+        # GB is the data the key allows, NOT free internet, and
+        # the phone still needs its own internet — and must not
+        # deflect a GB question to trial keys.
+        self.assertIn("not free internet", ai_talk.AI_SYSTEM)
+        self.assertIn("don't offer trial keys", ai_talk.AI_SYSTEM)
+
+    def test_gb_question_reaches_ai_with_gb_rule(self):
+        # The exact live question, via the AI path (a phrasing
+        # that misses the rule keywords still reaches Gemini):
+        # the prompt carries the question and the system prompt
+        # carries the GB rule.
+        post = _fake_post(_resp(
+            "400GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏပါဗျ 😊"))
+        out = ai_talk.ai_reply(
+            "400GB က ဘာလဲ အင်တာနက် Free သုံးရတာလား", _post=post)
+        payload = post.calls[0][1]
+        self.assertIn("400GB က ဘာလဲ အင်တာနက် Free သုံးရတာလား",
+                      payload["contents"][0]["parts"][0]["text"])
+        self.assertIn(
+            "not free internet",
+            payload["systemInstruction"]["parts"][0]["text"])
+        self.assertEqual(
+            out, "400GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏပါဗျ 😊")
+
+    def test_api_error_logs_reason_and_elapsed(self):
+        # v1.2.7: one log line per failed call — reason + ms — so
+        # journalctl shows why a fallback happened. No key or
+        # reply text in the line.
+        post = _fake_post(exc=Exception("503 Service Unavailable"))
+        with self.assertLogs("khp_bot", level="WARNING") as logs:
+            self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+        self.assertEqual(len(logs.records), 1)
+        msg = logs.records[0].getMessage()
+        self.assertIn("failed: Exception", msg)
+        self.assertIn("ms", msg)
+
+    def test_dropped_reply_logs_reason(self):
+        post = _fake_post(_resp("ကြည့်ပါ https://example.com/page"))
+        with self.assertLogs("khp_bot", level="WARNING") as logs:
+            self.assertIsNone(ai_talk.ai_reply("hi", _post=post))
+        self.assertIn("dropped: link",
+                      logs.records[0].getMessage())
 
     def test_no_key_returns_none_without_calling(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -348,12 +425,14 @@ class TestAiHandler(unittest.TestCase):
         joined = " ".join(t for _c, t, _k in self.bot.sent)
         self.assertIn("KHP - 25 BOT", joined)
 
-    def test_history_is_capped_at_six_turns(self):
+    def test_history_is_capped_at_three_turns(self):
+        # v1.2.7: talk_history is capped at 3 turns — the prompt
+        # is the speed cost.
         with mock.patch("bot.handlers.ai_reply", return_value="ရပါတယ်ဗျ 😊"):
             for i in range(5):
                 self._text(f"စကားအသစ် {i} ပြောချင်တယ်")
         hist = self._customer().get("talk_history", [])
-        self.assertEqual(len(hist), 6)
+        self.assertEqual(len(hist), 3)
 
     def test_off_topic_mid_flow_ai_answer_then_reprompt(self):
         # v1.2.6 live case (2026-12-03 21:54): off-topic while the

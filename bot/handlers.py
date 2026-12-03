@@ -28,7 +28,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from . import panels, state as state_mod
-from .ai_talk import ai_reply
+from .ai_talk import MAX_HISTORY_TURNS, ai_reply
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
                      PLANS, TRIAL_LINKS)
 from .sales_core import (MM, HOW_TO_TG, MONTHS_FRESH_MS, classify,
@@ -1079,12 +1079,13 @@ async def _ai_answer(st, customer, text, fallback):
     """Try the Gemini talk layer for a pure-unknown message; fall
     back to the dictated wording when the AI is unavailable (no key
     set, API error, timeout, unsafe reply). Never raises. The last
-    few turns live in customer["talk_history"] (max 6, text only,
-    capped per turn) so the AI sees context. The AI call runs in a
+    few turns live in customer["talk_history"] (max 3, text only,
+    capped per turn — v1.2.7, was 6: the prompt is the speed cost)
+    so the AI sees context. The AI call runs in a
     thread (run_in_executor, not to_thread — the VPS Python may be
     3.8, where to_thread does not exist)."""
     history = [t for t in (customer.get("talk_history") or [])
-               if isinstance(t, dict)][-6:]
+               if isinstance(t, dict)][-MAX_HISTORY_TURNS:]
     reply = None
     try:
         loop = asyncio.get_running_loop()
@@ -1094,7 +1095,7 @@ async def _ai_answer(st, customer, text, fallback):
     history = history + [{"role": "user", "text": (text or "")[:500]}]
     if reply:
         history.append({"role": "bot", "text": reply[:500]})
-    customer["talk_history"] = history[-6:]
+    customer["talk_history"] = history[-MAX_HISTORY_TURNS:]
     return reply or fallback
 
 

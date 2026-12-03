@@ -1571,7 +1571,11 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("ask_slip",
                 [f"{head}၊ {eff_months} လ ({fresh_server}) ယူမယ်နော်။\n\n"
                  + pick("လွဲပြီးရင် slip လေး ပို့ပေးပါဗျ — slip ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်ဗျ 🙏", "ငွေလွှဲပြီးရင် slip လေး ပို့ပေးနော် — slip လေး ရတာနဲ့ ကီးလေး ထုတ်ပေးပါ့မယ်ဗျ 🙏", "slip လေး ပို့ပေးပါဗျ — ရတာနဲ့ ကီး ထုတ်ပေးပါ့မယ်နော် 🙏")], None)
-    if "trial" in intents:
+    if "trial" in intents and "gb_question" not in intents:
+        # (v1.2.7, live test 2026-12-03 22:16): "400GB က ဘာလဲ
+        # အင်တာနက် Free သုံးရတာလား" carries "Free", so trial
+        # fires — but the question is what GB means, and the trial
+        # reply never answers it. A GB question wins over trial.
         return ("reply_only",
                 [pick(f"{head}၊ အစမ်းကီးလေးတွေ အပေါ်က auto-reply စာထဲမှာ "
                       f"ပါပါတယ်ဗျ — SG/JP/TH ၃ ခု စမ်းကြည့်လို့ရပါတယ်နော် 😊 "
@@ -1684,12 +1688,17 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if "gb_question" in intents:
         # "GB လိုလား" (user 2026-12-03 04:36) — GB is the data
         # allowance inside the key, not something the customer
-        # buys separately.
+        # buys separately. (v1.2.7, live test 2026-12-03 22:16:
+        # "400GB က ဘာလဲ အင်တာနက် Free သုံးရတာလား" — say plainly
+        # it is NOT free internet: the phone still needs its own
+        # data/wifi to connect.)
         return ("reply_only",
                 [f"{head}၊ GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏပါဗျ 😊\n\n"
                  f"၁ လ ကီးလေးဆိုရင် 400GB ပါတယ်ဗျ — တစ်လအတွင်း "
                  f"400GB အထိ သုံးလို့ရပါတယ်နော်။ သပ်သပ် GB ဝယ်စရာ "
                  f"မလိုပါဘူးဗျ၊ ကီးဖိုးထဲမှာ ပါပြီးသားပါဗျ။\n\n"
+                 f"အင်တာနက် Free သုံးရတာတော့ မဟုတ်ပါဘူးဗျ — ဖုန်းမှာ "
+                 f"data/wifi ရှိမှ ချိတ်သုံးလို့ရပါတယ်နော်။\n\n"
                  f"ကီးလေး ဝယ်ချင်ရင် ဘယ်ဆာဗာ ယူမလဲနော် — SG / JP / TH 😊"],
                 None)
     if "same_code_ask" in intents:

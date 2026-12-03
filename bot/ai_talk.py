@@ -1,4 +1,4 @@
-"""AI talk layer (v1.2.6) — free Gemini, talk ONLY.
+"""AI talk layer (v1.2.7) — free Gemini, talk ONLY.
 
 The bot is a keyword machine; the user wants it to talk like a human
 (user 2026-12-03 18:37: "bot က လူလို သဘာဝကျအောင် ပြောနိုင်တဲ့ ai").
@@ -15,6 +15,16 @@ gemini-flash-lite-latest answers the same prompt in ~1.5s with
 natural Burmese. The model is now env-configurable (GEMINI_MODEL)
 so the next switch is a VPS .env edit, not a rebuild.
 
+v1.2.7 (SPEED — user 2026-12-03 22:15: "အမြန်ဆုံး reply
+ပြန်အောင်လုပ်"): the plain prompt answers in ~1.5s but the bot's
+real call (full system prompt + 6-turn history) took 9.1s live
+(2026-12-03) — the prompt is the cost. So the system prompt is
+cut to its shortest form that keeps every rule, and history is
+3 turns instead of 6. The 10s timeout stays (fast fallback, no
+longer waits — raising it was considered and dropped at the
+user's order). AI failures now log ONE line (reason + elapsed
+ms) so journalctl shows why a fallback happened.
+
 Safety rules (hard):
 - The key comes only from the GEMINI_API_KEY environment variable
   (the VPS .env, set by the user from his Google AI Studio key).
@@ -29,9 +39,13 @@ Safety rules (hard):
   is joined from ALL parts, never parts[0] only.
 """
 import json
+import logging
 import os
+import time
 import urllib.error
 import urllib.request
+
+log = logging.getLogger("khp_bot")
 
 DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest"
 # DO NOT use gemini-2.5-flash / gemini-2.5-flash-lite: Google returns
@@ -55,25 +69,29 @@ def gemini_url():
     """Full generateContent endpoint for the configured model."""
     return GEMINI_API_BASE + gemini_model() + ":generateContent"
 AI_TIMEOUT_S = 10
-MAX_HISTORY_TURNS = 6
+MAX_HISTORY_TURNS = 3
 MAX_REPLY_CHARS = 800
 MAX_TURN_CHARS = 500
 
+# v1.2.7: the shortest form that keeps every rule (769 -> 686 chars).
+# Plain prompt ~1.5s; the bot's real call with the old 769-char
+# system + 6-turn history took 9.1s live (2026-12-03) — the prompt
+# is the cost, so it is cut here, not the timeout. The GB line is
+# NOT cut: live test 2026-12-03 22:16, "400GB က ဘာလဲ အင်တာနက်
+# Free သုံးရတာလား" got a trial-keys answer instead of an answer.
 AI_SYSTEM = (
-    "You are KHP - 25 BOT, an Outline VPN key seller on Telegram. "
-    "Talk like a warm, respectful human shopkeeper in Burmese — "
-    "always use ကျွန်တော် for yourself and end sentences with ဗျ. "
-    "Only SG / JP / TH servers exist — never mention or invent any "
-    "other server or country. Prices: 1 month 400GB 4,000 Ks, "
-    "2 months 1000GB 7,000 Ks, 3 months 1500GB 10,000 Ks. Trial "
-    "keys exist — a customer can try one first. Payment comes "
-    "first (KPay / Wave) and the key is sent after the payment "
-    "slip. If the customer wants to buy, ask which server "
-    "(SG / JP / TH) and how many months. Keep replies short — "
-    "1 to 3 short lines. Match the customer's language: Burmese "
-    "unless they write in English. Never send a link, a key, or "
-    "an ss:// address. Never invent a price, a server, a link, "
-    "or a key.")
+    "You are KHP - 25 BOT, an Outline VPN seller on Telegram. "
+    "Reply in warm, respectful Burmese as ကျွန်တော်, ending sentences "
+    "with ဗျ. Only SG, JP, TH servers exist — never mention another. "
+    "Prices: 1 month 400GB 4,000 Ks; 2 months 1000GB 7,000 Ks; "
+    "3 months 1500GB 10,000 Ks. Trial keys exist. Payment "
+    "(KPay/Wave) comes first, key after the slip. If they want to "
+    "buy, ask server and months. Keep it 1–3 short lines. Match "
+    "their language (Burmese unless English). Never send or invent "
+    "a link, key, price, or server. GB is the data the key allows "
+    "for that period — not free internet; the phone still needs its "
+    "own internet to connect. If asked what GB means, say that — "
+    "don't offer trial keys.")
 
 
 def ai_enabled():
@@ -128,6 +146,36 @@ def _clean_reply(text):
     return t
 
 
+def _exc_reason(exc):
+    """Short failure reason for the log line — the exception class
+    (or the HTTP status), never the message: it could carry a URL
+    with the key in it."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return "failed: HTTP %s" % exc.code
+    return "failed: %s" % type(exc).__name__
+
+
+def _drop_reason(text):
+    """Why a returned reply was unusable — mirrors _clean_reply."""
+    if not text or not text.strip():
+        return "dropped: empty"
+    low = text.strip().lower()
+    if ("ss://" in low or "http://" in low or "https://" in low
+            or "t.me" in low or "www." in low):
+        return "dropped: link"
+    if len(text.strip()) > MAX_REPLY_CHARS:
+        return "dropped: too_long"
+    return "dropped: unknown"
+
+
+def _log_fail(reason, start):
+    """ONE log line per failed AI call (v1.2.7): reason + elapsed ms,
+    so journalctl shows why a fallback happened. No key, no reply
+    text, no prompt — nothing sensitive."""
+    log.warning("ai_reply %s (%.0f ms)",
+                reason, (time.monotonic() - start) * 1000)
+
+
 def ai_reply(text, history=None, _post=None):
     """One Gemini call for a free-form customer message. Returns the
     reply text, or None when the AI is unavailable or the reply is
@@ -136,6 +184,7 @@ def ai_reply(text, history=None, _post=None):
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return None
+    start = time.monotonic()
     try:
         payload = {
             "contents": [{"parts": [{"text": _build_prompt(text, history)}]}],
@@ -143,6 +192,11 @@ def ai_reply(text, history=None, _post=None):
         }
         post = _post or _post_json
         resp = post(gemini_url() + "?key=" + key, payload, AI_TIMEOUT_S)
-        return _clean_reply(_extract_text(resp))
-    except Exception:
+        raw = _extract_text(resp)
+        reply = _clean_reply(raw)
+        if reply is None:
+            _log_fail(_drop_reason(raw), start)
+        return reply
+    except Exception as exc:
+        _log_fail(_exc_reason(exc), start)
         return None

@@ -665,6 +665,12 @@ class TestSBHIntentsV12(unittest.TestCase):
     def test_gb_question(self):
         self.assertIn("gb_question", core.classify("GB လိုလား"))
         self.assertIn("gb_question", core.classify("GB က ဘာလဲ"))
+        # Live case (v1.2.7, 2026-12-03 22:16): "400GB က ဘာလဲ
+        # အင်တာနက် Free သုံးရတာလား" — "Free" also fires trial,
+        # but the question is what GB means.
+        self.assertIn(
+            "gb_question",
+            core.classify("400GB က ဘာလဲ အင်တာနက် Free သုံးရတာလား"))
 
     def test_server_unavailable(self):
         self.assertEqual(core.detect_unavailable_server("korea"),
@@ -808,6 +814,24 @@ class TestDecideV12(unittest.TestCase):
     def test_gb_question_reply(self):
         _a, replies, _p = self._decide({"gb_question"})
         self.assertIn("400GB", replies[0])
+        # v1.2.7: say plainly it is NOT free internet — the phone
+        # still needs its own data/wifi.
+        self.assertIn("မဟုတ်ပါဘူး", replies[0])
+        self.assertIn("data/wifi", replies[0])
+
+    def test_gb_question_beats_trial(self):
+        # v1.2.7, live test 2026-12-03 22:16: "400GB က ဘာလဲ
+        # အင်တာနက် Free သုံးရတာလား" got the trial-keys reply
+        # instead of an answer — "Free" fires trial, but the GB
+        # question must win, and the reply must answer it.
+        intents = core.classify(
+            "400GB က ဘာလဲ အင်တာနက် Free သုံးရတာလား")
+        self.assertIn("gb_question", intents)
+        self.assertIn("trial", intents)
+        _a, replies, _p = self._decide(intents)
+        self.assertIn("400GB", replies[0])
+        self.assertIn("မဟုတ်ပါဘူး", replies[0])
+        self.assertNotIn("အစမ်းကီး", replies[0])
 
     def test_server_unavailable_reply(self):
         _a, replies, _p = self._decide(
