@@ -1,4 +1,4 @@
-"""AI talk layer (v1.2.7) — free Gemini, talk ONLY.
+"""AI talk layer (v1.2.8) — free Gemini, talk ONLY.
 
 The bot is a keyword machine; the user wants it to talk like a human
 (user 2026-12-03 18:37: "bot က လူလို သဘာဝကျအောင် ပြောနိုင်တဲ့ ai").
@@ -24,6 +24,13 @@ cut to its shortest form that keeps every rule, and history is
 longer waits — raising it was considered and dropped at the
 user's order). AI failures now log ONE line (reason + elapsed
 ms) so journalctl shows why a fallback happened.
+
+v1.2.8 (GB wording — user correction 2026-12-03 22:28): the
+v1.2.7 GB reply ("GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏ", "သပ်သပ်
+GB ဝယ်စရာ မလိုဘူး") made buyers think the 400GB IS mobile
+data. The GB is the key's monthly usage limit — never call it
+"data", never say GB can be bought separately. Same rule in
+AI_SYSTEM and in the gb_question rule reply (sales_core.py).
 
 Safety rules (hard):
 - The key comes only from the GEMINI_API_KEY environment variable
@@ -73,12 +80,11 @@ MAX_HISTORY_TURNS = 3
 MAX_REPLY_CHARS = 800
 MAX_TURN_CHARS = 500
 
-# v1.2.7: the shortest form that keeps every rule (769 -> 686 chars).
-# Plain prompt ~1.5s; the bot's real call with the old 769-char
-# system + 6-turn history took 9.1s live (2026-12-03) — the prompt
-# is the cost, so it is cut here, not the timeout. The GB line is
-# NOT cut: live test 2026-12-03 22:16, "400GB က ဘာလဲ အင်တာနက်
-# Free သုံးရတာလား" got a trial-keys answer instead of an answer.
+# v1.2.8: GB wording (user correction 2026-12-03 22:28) — the
+# GB is the key's monthly usage limit. NEVER call it "data" and
+# NEVER say GB can be bought separately: the v1.2.7 reply ("data
+# ပမာဏ", "သပ်သပ် GB ဝယ်စရာ မလိုဘူး") made buyers think the
+# 400GB IS mobile data. Same rule here as in the rule layer.
 AI_SYSTEM = (
     "You are KHP - 25 BOT, an Outline VPN seller on Telegram. "
     "Reply in warm, respectful Burmese as ကျွန်တော်, ending sentences "
@@ -88,10 +94,11 @@ AI_SYSTEM = (
     "(KPay/Wave) comes first, key after the slip. If they want to "
     "buy, ask server and months. Keep it 1–3 short lines. Match "
     "their language (Burmese unless English). Never send or invent "
-    "a link, key, price, or server. GB is the data the key allows "
-    "for that period — not free internet; the phone still needs its "
-    "own internet to connect. If asked what GB means, say that — "
-    "don't offer trial keys.")
+    "a link, key, price, or server. GB is the key's usage limit "
+    "for the month — never call it 'data' and never say GB can be "
+    "bought separately; not free internet; the phone still needs "
+    "its own internet to connect. If asked what GB means, say "
+    "that — don't offer trial keys.")
 
 
 def ai_enabled():

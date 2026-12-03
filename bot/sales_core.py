@@ -1686,17 +1686,19 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  f"app ထဲမှာ + နှိပ်ပြီး paste လုပ်ရုံပါပဲနော် 🙏"],
                 None)
     if "gb_question" in intents:
-        # "GB လိုလား" (user 2026-12-03 04:36) — GB is the data
-        # allowance inside the key, not something the customer
-        # buys separately. (v1.2.7, live test 2026-12-03 22:16:
-        # "400GB က ဘာလဲ အင်တာနက် Free သုံးရတာလား" — say plainly
-        # it is NOT free internet: the phone still needs its own
-        # data/wifi to connect.)
+        # "GB လိုလား" (user 2026-12-03 04:36). v1.2.8, live
+        # correction 2026-12-03 22:28: NEVER call the GB "data"
+        # ("data ပမာဏ") and NEVER say "သပ်သပ် GB ဝယ်စရာ မလိုဘူး"
+        # / "ကီးဖိုးထဲမှာ ပါပြီးသား" — that makes buyers think
+        # the 400GB IS mobile data, as if GB were a data package
+        # you could buy separately. The GB is the key's monthly
+        # usage allowance, nothing else. Internet is still NOT
+        # free: the phone needs its own data/wifi to connect.
         return ("reply_only",
-                [f"{head}၊ GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏပါဗျ 😊\n\n"
+                [f"{head}၊ 400GB ဆိုတာ ဒီကီးနဲ့ တစ်လအတွင်း "
+                 f"သုံးလို့ရတဲ့ ပမာဏဗျ 😊\n\n"
                  f"၁ လ ကီးလေးဆိုရင် 400GB ပါတယ်ဗျ — တစ်လအတွင်း "
-                 f"400GB အထိ သုံးလို့ရပါတယ်နော်။ သပ်သပ် GB ဝယ်စရာ "
-                 f"မလိုပါဘူးဗျ၊ ကီးဖိုးထဲမှာ ပါပြီးသားပါဗျ။\n\n"
+                 f"400GB အထိ သုံးလို့ရပါတယ်နော်။\n\n"
                  f"အင်တာနက် Free သုံးရတာတော့ မဟုတ်ပါဘူးဗျ — ဖုန်းမှာ "
                  f"data/wifi ရှိမှ ချိတ်သုံးလို့ရပါတယ်နော်။\n\n"
                  f"ကီးလေး ဝယ်ချင်ရင် ဘယ်ဆာဗာ ယူမလဲနော် — SG / JP / TH 😊"],

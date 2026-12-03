@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI talk layer tests (v1.2.7) — free Gemini, talk only.
+"""AI talk layer tests (v1.2.8) — free Gemini, talk only.
 
 Unit tests use a mocked Gemini transport: no key, no network, no
 real credential anywhere. The live call was verified from this VM
@@ -117,19 +117,29 @@ class TestAiReply(unittest.TestCase):
         # v1.2.7, live test 2026-12-03 22:16: "400GB က ဘာလဲ
         # အင်တာနက် Free သုံးရတာလား" got a trial-keys answer
         # instead of an answer. The AI rules must say plainly:
-        # GB is the data the key allows, NOT free internet, and
+        # GB is the key's usage limit, NOT free internet, and
         # the phone still needs its own internet — and must not
         # deflect a GB question to trial keys.
+        # v1.2.8 (user correction 2026-12-03 22:28): NEVER call
+        # the GB "data" and NEVER say GB can be bought
+        # separately — that made buyers think the 400GB IS
+        # mobile data.
         self.assertIn("not free internet", ai_talk.AI_SYSTEM)
         self.assertIn("don't offer trial keys", ai_talk.AI_SYSTEM)
+        self.assertIn("usage limit", ai_talk.AI_SYSTEM)
+        self.assertIn("never call it 'data'", ai_talk.AI_SYSTEM)
+        self.assertIn("never say GB can be bought separately",
+                      ai_talk.AI_SYSTEM)
+        self.assertNotIn("data ပမာဏ", ai_talk.AI_SYSTEM)
 
     def test_gb_question_reaches_ai_with_gb_rule(self):
         # The exact live question, via the AI path (a phrasing
         # that misses the rule keywords still reaches Gemini):
         # the prompt carries the question and the system prompt
-        # carries the GB rule.
+        # carries the GB rule. v1.2.8: the fake reply uses the
+        # corrected wording — usage limit, never "data".
         post = _fake_post(_resp(
-            "400GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏပါဗျ 😊"))
+            "400GB ဆိုတာ ဒီကီးနဲ့ တစ်လအတွင်း သုံးလို့ရတဲ့ ပမာဏပါဗျ 😊"))
         out = ai_talk.ai_reply(
             "400GB က ဘာလဲ အင်တာနက် Free သုံးရတာလား", _post=post)
         payload = post.calls[0][1]
@@ -139,7 +149,7 @@ class TestAiReply(unittest.TestCase):
             "not free internet",
             payload["systemInstruction"]["parts"][0]["text"])
         self.assertEqual(
-            out, "400GB ဆိုတာ ကီးထဲမှာ ပါတဲ့ data ပမာဏပါဗျ 😊")
+            out, "400GB ဆိုတာ ဒီကီးနဲ့ တစ်လအတွင်း သုံးလို့ရတဲ့ ပမာဏပါဗျ 😊")
 
     def test_api_error_logs_reason_and_elapsed(self):
         # v1.2.7: one log line per failed call — reason + ms — so

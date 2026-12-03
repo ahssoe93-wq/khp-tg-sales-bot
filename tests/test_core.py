@@ -818,6 +818,15 @@ class TestDecideV12(unittest.TestCase):
         # still needs its own data/wifi.
         self.assertIn("မဟုတ်ပါဘူး", replies[0])
         self.assertIn("data/wifi", replies[0])
+        # v1.2.8 (user correction 2026-12-03 22:28): the GB is
+        # the key's monthly usage allowance — NEVER call it
+        # "data" and NEVER say GB can be bought separately, or
+        # buyers think the 400GB IS mobile data.
+        self.assertNotIn("data ပမာဏ", replies[0])
+        self.assertNotIn("သပ်သပ် GB ဝယ်စရာ", replies[0])
+        self.assertNotIn("ကီးဖိုးထဲမှာ ပါပြီးသား", replies[0])
+        self.assertIn("တစ်လအတွင်း သုံးလို့ရတဲ့ ပမာဏ", replies[0])
+        self.assertIn("SG / JP / TH", replies[0])
 
     def test_gb_question_beats_trial(self):
         # v1.2.7, live test 2026-12-03 22:16: "400GB က ဘာလဲ
@@ -832,6 +841,11 @@ class TestDecideV12(unittest.TestCase):
         self.assertIn("400GB", replies[0])
         self.assertIn("မဟုတ်ပါဘူး", replies[0])
         self.assertNotIn("အစမ်းကီး", replies[0])
+        # v1.2.8: same GB wording rule as test_gb_question_reply.
+        self.assertNotIn("data ပမာဏ", replies[0])
+        self.assertNotIn("သပ်သပ် GB ဝယ်စရာ", replies[0])
+        self.assertIn("တစ်လအတွင်း သုံးလို့ရတဲ့ ပမာဏ", replies[0])
+        self.assertIn("data/wifi", replies[0])
 
     def test_server_unavailable_reply(self):
         _a, replies, _p = self._decide(
