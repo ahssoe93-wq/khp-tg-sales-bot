@@ -2090,3 +2090,216 @@ class TestCreditDurationLatePayV1214(unittest.TestCase):
         self.assertIsNone(core.credit_deadline_str({}))
         self.assertIsNone(core.credit_deadline_str(
             {"unpaid_credit": []}))
+
+
+class TestTeachingV1215(unittest.TestCase):
+    """v1.2.15 — daily teaching 2026-12-04 (watermark 2026-12-02):
+    Dec 3-4 @KHP25 phrases that still hit the unknown fallback,
+    plus the Khwar Gyi create-timeout lesson (Dec 4 01:00)."""
+
+    def _decide(self, intents, ctx=None, months=None, server=None):
+        return core.decide({"name": "Test", "form": None}, intents,
+                           months, server, None, ctx or {})
+
+    # ---- polite buy forms + trial take --------------------------
+    def test_polite_buy_forms_classify(self):
+        # Thar Latt 2026-12-03 20:18: "Key အသစ်ဝယ်ပါမယ်" got the
+        # unknown fallback; Oct 16: "Key အသစ်ဝယ်ချင်ပါတယ်" same —
+        # neither contains "ဝယ်မယ်" / "ဝယ်ချင်တယ်" as a substring.
+        for t in ("Key အသစ်ဝယ်ပါမယ်", "Key အသစ် ဝယ်ချင်ပါတယ်",
+                  "ဝယ်ပါမယ်", "ကီး ဝယ်ချင်ပါတယ်"):
+            self.assertIn("buy", core.classify(t), t)
+
+    def test_trial_take_classifies_buy(self):
+        # H Mk 2026-12-03 17:00: after trialing SG, "အဲ့တာယူ"
+        # (take that one) got the fallback while the loop kept
+        # re-asking the server. The buy flow then asks
+        # server/months — the bot serves all three trial keys, so
+        # it cannot know which one was tried.
+        for t in ("အဲ့တာယူ", "အဲ့ဒါယူ", "အဲ့တာပဲယူ", "အဲ့ဒါပဲယူ"):
+            self.assertIn("buy", core.classify(t), t)
+
+    def test_trial_take_starts_buy_flow(self):
+        action, replies, _p = self._decide(core.classify("အဲ့တာယူ"))
+        self.assertEqual(action, "ask_months")
+        self.assertIn("ဘယ်နှစ်လ", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    # ---- goodbye --------------------------------------------------
+    def test_goodbye_classifies(self):
+        # Live 2026-12-03 05:16: "တာတာပါ" got the unknown fallback.
+        for t in ("တာတာပါ", "တာတာ", "တာ့တာ", "ဘိုင်", "bye",
+                  "သွားတော့မယ်"):
+            self.assertIn("goodbye", core.classify(t), t)
+
+    def test_goodbye_does_not_classify(self):
+        # "slip ပို့သွားပြီ" (sent the slip) and bare "သွားပြီ" must
+        # NOT be farewells — "သွားပြီ" hides inside "ပို့သွားပြီ".
+        self.assertNotIn("goodbye", core.classify("slip ပို့သွားပြီ"))
+        self.assertNotIn("goodbye", core.classify("သွားပြီ"))
+
+    def test_goodbye_replies_farewell_not_fallback(self):
+        action, replies, _p = self._decide({"goodbye"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("တာတာ", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    # ---- already_told: repeat frustration ------------------------
+    def test_repeat_frustration_classifies(self):
+        # Nway Oo Aung 2026-12-03 15:00: "ခဏခဏ ပြန်ဖြေနေရတယ်"
+        # (having to answer again and again) got the fallback.
+        for t in ("ခဏခဏ ပြန်ဖြေနေရတယ်", "ပြန်ဖြေနေရတယ်",
+                  "ထပ်ဖြေပေးပါ"):
+            self.assertIn("already_told", core.classify(t), t)
+
+    # ---- confused: "what are you saying" ------------------------
+    def test_what_are_you_saying_classifies(self):
+        # H Mk 2026-12-03 17:00: "ဘာတွေပြောနေတာလဲ" got the fallback.
+        for t in ("ဘာတွေပြောနေတာလဲ", "ဘာပြောနေတာလဲ"):
+            self.assertIn("confused", core.classify(t), t)
+
+    # ---- servers_ask: "which server" ----------------------------
+    def test_which_server_classifies(self):
+        self.assertIn("servers_ask", core.classify("ဘယ်ဆာဗာ"))
+        self.assertIn("servers_ask", core.classify("ဘယ်ဆာဗာလဲ"))
+
+    # ---- mytel ----------------------------------------------------
+    def test_mytel_classifies(self):
+        # Live 2026-12-03 05:49: "mytel ရလား" got the unknown
+        # fallback once Gemini was removed.
+        for t in ("mytel ရလား", "mytelpay ရလား",
+                  "Mytel Pay နဲ့ ပေးလို့ရလား"):
+            self.assertIn("mytel_ask", core.classify(t), t)
+
+    def test_mytel_answer_says_not_accepted(self):
+        action, replies, _p = self._decide({"mytel_ask"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("Mytel Pay မရပါဘူး", replies[0])
+        self.assertIn("09763423467", replies[0])
+        self.assertIn("09668560403", replies[0])
+
+    def test_mytel_beats_payment_methods(self):
+        # "mytelpay ရလား" fires both intents — the explicit Mytel
+        # answer wins, not the bare numbers reply.
+        intents = core.classify("mytelpay ရလား")
+        self.assertIn("mytel_ask", intents)
+        self.assertIn("payment_methods", intents)
+        _a, replies, _p = self._decide(intents)
+        self.assertIn("Mytel Pay မရပါဘူး", replies[0])
+
+    def test_payment_methods_reply_unchanged(self):
+        # The shared-numbers refactor must not change the reply.
+        _a, replies, _p = self._decide({"payment_methods"})
+        self.assertIn("09763423467", replies[0])
+        self.assertIn("09668560403", replies[0])
+        self.assertIn("Payment", replies[0])
+        self.assertNotIn("Mytel", replies[0])
+
+    # ---- server_unavailable fallback has no doubled word --------
+    def test_server_unavailable_no_server_asked(self):
+        # decide() without ctx["server_asked"] must still read
+        # cleanly — never "အဲ့ ဆာဗာ ဆာဗာ".
+        _a, replies, _p = self._decide({"server_unavailable"})
+        self.assertIn("ဆာဗာ မရှိပါဘူးဗျ", replies[0])
+        self.assertNotIn("ဆာဗာ ဆာဗာ", replies[0])
+
+
+class _FakeMarzbanPanel:
+    """Minimal Marzban client stub: get_user only."""
+    def __init__(self, user=None):
+        self._user = user
+
+    def login(self):
+        return True
+
+    def get_user(self, tag):
+        return self._user
+
+
+class _FakeXuiPanel:
+    """Minimal 3X-UI client stub: find_in_inbound only."""
+    def __init__(self, found=None):
+        self._found = found
+
+    def login(self):
+        return True
+
+    def find_in_inbound(self, tag):
+        return self._found, "Outline"
+
+
+class TestCreateTimeoutRecoveryV1215(unittest.TestCase):
+    """v1.2.15 — Dec 4 01:00 Khwar Gyi: the Marzban create POST
+    timed out but the user had landed on TH-XI. The bot must check
+    the panel before failing, or a retry creates a duplicate key
+    (unique_tag appends 2)."""
+
+    def _plan(self, server="TH"):
+        return {"server": server, "tag": "KhwarGyi__4_3_2027",
+                "total_gb": 1500 * core.GB,
+                "marzban_expire": 1804095000,
+                "xui_expiry_ms": 1804095000000}
+
+    def _patches(self, panel):
+        return (mock.patch.object(
+                    panels, "unique_tag",
+                    return_value="KhwarGyi__4_3_2027"),
+                mock.patch.object(
+                    panels, "create_on_server",
+                    return_value=(False, None,
+                                  "TH create error: timed out")),
+                mock.patch.object(
+                    panels, "panel_for", return_value=panel))
+
+    def test_marzban_timeout_recovers_landed_key(self):
+        user = {"username": "KhwarGyi__4_3_2027",
+                "proxies": {"shadowsocks": {
+                    "password": "rec0veredpw",
+                    "method": "chacha20-ietf-poly1305"}}}
+        p1, p2, p3 = self._patches(_FakeMarzbanPanel(user))
+        with p1, p2, p3, mock.patch.object(
+                panels, "test_key",
+                return_value=(True, "45.144.164.241")):
+            ok, link, err = panels.issue_key(self._plan(), "pw")
+        self.assertTrue(ok, err)
+        self.assertIsNone(err)
+        self.assertTrue(link.startswith("ss://"))
+        self.assertIn("th-xi.giize.com:1081", link)
+        userinfo = link[5:].split("@")[0]
+        decoded = base64.b64decode(
+            userinfo + "=" * (-len(userinfo) % 4)).decode()
+        self.assertEqual(decoded, "chacha20-ietf-poly1305:rec0veredpw")
+
+    def test_xui_timeout_recovers_landed_key(self):
+        found = {"password": "xuipw",
+                 "method": "chacha20-ietf-poly1305",
+                 "totalGB": 1610612736000,
+                 "expiryTime": 1804095000000}
+        p1, p2, p3 = self._patches(_FakeXuiPanel(found))
+        with p1, p2, p3, mock.patch.object(
+                panels, "test_key",
+                return_value=(True, "38.143.181.53")):
+            ok, link, err = panels.issue_key(
+                self._plan(server="JP"), "pw")
+        self.assertTrue(ok, err)
+        self.assertIsNone(err)
+        self.assertTrue(link.startswith("ss://"))
+        self.assertIn("khp-pre7j.hi-hi.giize.com:1080", link)
+
+    def test_timeout_without_landed_key_still_fails(self):
+        p1, p2, p3 = self._patches(_FakeMarzbanPanel(None))
+        with p1, p2, p3:
+            ok, link, err = panels.issue_key(self._plan(), "pw")
+        self.assertFalse(ok)
+        self.assertIsNone(link)
+        self.assertIn("timed out", err)
+
+    def test_recovery_lookup_error_is_not_landed(self):
+        p1, p2 = self._patches(_FakeMarzbanPanel(None))[:2]
+        with p1, p2, mock.patch.object(
+                panels, "panel_for",
+                side_effect=RuntimeError("panel down")):
+            ok, link, err = panels.issue_key(self._plan(), "pw")
+        self.assertFalse(ok)
+        self.assertIsNone(link)
+        self.assertIn("timed out", err)

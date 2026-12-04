@@ -314,6 +314,38 @@ def test_key(link, expected_ip):
     return testkey.test_key(link, expected_ip)
 
 
+def recover_link(server, tag, pw):
+    """Rebuild the ss:// link from the panel record for a tag that
+    already exists there. A create call can FAIL even though the key
+    landed (v1.2.15, Dec 4 01:00 Khwar Gyi: the Marzban POST timed
+    out but the user existed on TH-XI — the loop verified it on the
+    panel, test-connected and sent it instead of failing). Returns
+    the link, or None when the tag is not on the panel. Never
+    raises: a failed lookup is just "not landed"."""
+    try:
+        p = panel_for(server, pw)
+        p.login()
+        if PANELS[server]["kind"] == "marzban":
+            u = p.get_user(tag)
+            if not u:
+                return None
+            proxies = (u.get("proxies") or {}).get("shadowsocks") or {}
+            password = proxies.get("password")
+            if not password:
+                return None
+            method = proxies.get("method", "chacha20-ietf-poly1305")
+            return build_marzban_link(method, password, server, tag)
+        found, _remark = p.find_in_inbound(tag)
+        if not found or not found.get("password"):
+            return None
+        return build_xui_link(
+            found.get("method", "chacha20-ietf-poly1305"),
+            found["password"], server, tag,
+            found.get("totalGB") or 0, found.get("expiryTime") or 0)
+    except Exception:
+        return None
+
+
 def issue_key(plan, pw, dry_run=False):
     """Create + test-connect a key. On test-fail: DELETE + RECREATE once
     with a fresh password (a re-PUT does NOT fix a failed push).
@@ -329,7 +361,12 @@ def issue_key(plan, pw, dry_run=False):
             server, tag, plan["total_gb"], plan["marzban_expire"],
             plan["xui_expiry_ms"], pw)
         if not ok:
-            return False, None, err
+            # A failed create may still have landed (timeout after
+            # the panel wrote the user) — check the panel before
+            # failing, or a retry would create a DUPLICATE key.
+            link = recover_link(server, tag, pw)
+            if not link:
+                return False, None, err
         ok_test, ip = test_key(link, PANELS[server]["exit_ip"])
         if ok_test:
             return True, link, None

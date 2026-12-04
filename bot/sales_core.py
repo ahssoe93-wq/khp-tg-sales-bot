@@ -1208,6 +1208,14 @@ def classify(text, has_photo=False):
         out.add("blessing")
     if has(t, "good night", "အိပ်ပြီ", "အိပ်တော့မယ်"):
         out.add("goodnight")
+    # A goodbye (v1.2.15, live 2026-12-03 05:16: "တာတာပါ" got the
+    # unknown fallback — a farewell is not a question the bot failed
+    # to understand). Warm farewell, never the fallback, never a
+    # plan declaration. Bare "သွားပြီ" is deliberately NOT here:
+    # "slip ပို့သွားပြီ" (sent the slip) contains it.
+    if has(t, "တာတာပါ", "တာတာ", "တာ့တာ", "ဘိုင်", "bye",
+           "သွားတော့မယ်"):
+        out.add("goodbye")
     # A referral (v1.2.3, live test 2026-12-03 05:56:
     # "သူငယ်ချင်းတွေကို လမ်းညွှန်ပေးလိုက်ပါမယ်" got the generic
     # buy/trial menu instead of a thank-you). A referral is a
@@ -1318,7 +1326,17 @@ def classify(text, has_photo=False):
         out.add("server_unavailable")
     if has(t, "ဝယ်မယ်", "ဝယ်ချင်တယ်", "ဝယ်ချင်လို့", "ထပ်ဝယ်", "ယူမယ်",
            "ယူပါမယ်", "ယူပါ", "လိုချင်တယ်", "buy", "ဝယ်လို့ရ", "ဝယ်မို့",
-           "ဝယ်မလို့", "သက်တမ်းကုန်", "ကုန်တော့", "ကုန်တာ"):
+           "ဝယ်မလို့", "သက်တမ်းကုန်", "ကုန်တော့", "ကုန်တာ",
+           # (v1.2.15) Polite buy forms (Thar Latt 2026-12-03 20:18:
+           # "Key အသစ်ဝယ်ပါမယ်" got the unknown fallback — "ဝယ်ပါမယ်"
+           # and "ဝယ်ချင်ပါတယ်" carry no "ဝယ်မယ်"/"ဝယ်ချင်တယ်"
+           # substring) and the trial take (H Mk 2026-12-03 17:00:
+           # "အဲ့တာယူ" after trialing — take THAT one — got the
+           # fallback; the buy flow then asks server/months, since
+           # the bot serves all three trial keys and cannot know
+           # which one was tried).
+           "ဝယ်ပါမယ်", "ဝယ်ချင်ပါတယ်",
+           "အဲ့တာယူ", "အဲ့ဒါယူ", "အဲ့တာပဲယူ", "အဲ့ဒါပဲယူ"):
         out.add("buy")
     if has(t, "ဈေး", "စျေး", "price", "ဘယ်လောက်"):
         out.add("price")
@@ -1393,6 +1411,15 @@ def classify(text, has_photo=False):
     if has(t, "ဖုန်း ၂ လုံး", "ဖုန်း 2 လုံး", "ဖုန်းနှစ်လုံး",
            "ဖုန်း နှစ်လုံး", "ဖုန်းဘယ်နှစ်လုံး", "ဖုန်း ဘယ်နှစ်လုံး"):
         out.add("multi_device")
+    # Mytel Pay (v1.2.15, live 2026-12-03 05:49: "mytel ရလား" got
+    # the unknown fallback once Gemini was removed — a payment
+    # question must never fall to the fallback. Mytel Pay is NOT
+    # accepted; only KPay + Wave. A separate intent so decide()
+    # can say so plainly instead of just listing the numbers.
+    # ("mytelpay" also fires payment_methods via "pay" — decide()
+    # checks mytel_ask first.)
+    if has(t, "mytel"):
+        out.add("mytel_ask")
     # Payment methods (v1.2.10, live 2026-12-03 23:17: "ဘာနဲ့ငွေပို့ရမလဲ"
     # mid-buy-flow got the generic fallback — "ငွေပို့" matched NO rule
     # and the AI call failed. A payment question is a core buy
@@ -1414,18 +1441,31 @@ def classify(text, has_photo=False):
     if has(t, "kpay", "wave", "ငွေလွှဲ", "ဘယ်လိုပေး", "how to pay",
            "payment", "slip"):
         out.add("pay_how")
-    if has(t, "ဆာဗာတွေ", "ဘာဆာဗာ", "ဆာဗာဘာလဲ", "ဆာဗာရှိလဲ"):
+    if has(t, "ဆာဗာတွေ", "ဘာဆာဗာ", "ဆာဗာဘာလဲ", "ဆာဗာရှိလဲ",
+           # (v1.2.15) The plain "which server?" form — "ဘယ်ဆာဗာ"
+           # got the unknown fallback; it asks the same question as
+           # "ဘာဆာဗာတွေရလဲ".
+           "ဘယ်ဆာဗာ"):
         out.add("servers_ask")
     if has(t, "နေကောင်း"):
         out.add("how_are_you")
     if has(t, "ဘာတွေလဲ", "ဘာလဲကွာ", "ဘာလဲ", "ဘာတုန်း",
-           "ဘာဖြစ်တာလဲ"):
+           "ဘာဖြစ်တာလဲ",
+           # (v1.2.15) "What are you saying?" (H Mk 2026-12-03 17:00:
+           # "ဘာတွေပြောနေတာလဲ" got the unknown fallback — the
+           # confused apology fits it, not the buy menu).
+           "ဘာတွေပြော", "ဘာပြောနေ"):
         out.add("confused")
     # "I already told you" (v1.2.3, Koko Aung 2026-12-01 23:08:
     # "ပြောထားတယ်လေ" got the unknown fallback, which asked about
     # buying as if nothing had been said). Apologise briefly and ask
     # them to repeat it — never the buy menu, never a slip nudge.
-    if has(t, "ပြောထားတယ်", "ပြောပြီးသား", "ပြောထားပါ", "ပြောပြီးပြီ"):
+    # (v1.2.15) The repeat frustration (Nway Oo Aung 2026-12-03
+    # 15:00: "ခဏခဏ ပြန်ဖြေနေရတယ်" — having to answer again and
+    # again — got the fallback; "ပြန်ဖြေနေ" / "ထပ်ဖြေ" is the same
+    # complaint in other words.)
+    if has(t, "ပြောထားတယ်", "ပြောပြီးသား", "ပြောထားပါ", "ပြောပြီးပြီ",
+           "ပြန်ဖြေနေ", "ထပ်ဖြေ"):
         out.add("already_told")
     if has(t, "မင်္ဂလာပါ", "hello", "hi", "ဟိုင်း"):
         out.add("greeting")
@@ -1482,6 +1522,16 @@ def price_short():
             "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။")
 
 
+# The payment numbers block — ONE source of truth (v1.2.10):
+# payment_methods_reply and the Mytel answer share it, so the
+# numbers can never drift between two copies.
+PAYMENT_DETAILS = (
+    "💳 KPay — 09763423467 (U Aung Hein Soe)\n"
+    "💳 Wave — 09668560403 (Than Zaw Oo)\n\n"
+    "လွဲပြီးရင် slip လေး ပို့ပေးပါဗျ 🙏\n\n"
+    "Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။")
+
+
 def payment_methods_reply(head):
     """The payment details (v1.2.10): KPay + Wave numbers, slip
     request, note "Payment". ONE source of truth for the
@@ -1489,10 +1539,7 @@ def payment_methods_reply(head):
     never drift between two copies."""
     return (pick(f"{head}၊ ရပါတယ်ဗျ 😊\n\n",
                  f"{head}၊ ဟုတ်ကဲ့ဗျ 😊\n\n")
-            + "💳 KPay — 09763423467 (U Aung Hein Soe)\n"
-            "💳 Wave — 09668560403 (Than Zaw Oo)\n\n"
-            "လွဲပြီးရင် slip လေး ပို့ပေးပါဗျ 🙏\n\n"
-            "Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။")
+            + PAYMENT_DETAILS)
 
 
 # Greeting introduction (v1.2.4, user 2026-12-03 18:28, live test:
@@ -1775,6 +1822,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return "reply_only", ["ကျေးဇူးတင်ပါတယ်ဗျ 🙏"], None
     if "goodnight" in intents:
         return "reply_only", ["ကောင်းသောညလေးဖြစ်ပါစေ"], None
+    if "goodbye" in intents:
+        # (v1.2.15) A farewell is a farewell — never the unknown
+        # fallback, never a slip nudge, never a plan declaration.
+        return ("reply_only",
+                [pick("တာတာပါဗျ 😊 လိုအပ်ရင် အချိန်မရွေး လာပြောနော် 🙏",
+                      "တာတာပါဗျ 😊 ကျေးဇူးတင်ပါတယ်နော် 🙏")],
+                None)
     if "referral" in intents:
         # A referral is a thank-you, never the buy/trial menu.
         return ("reply_only",
@@ -1869,7 +1923,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # (v1.2.3: checked BEFORE swap_ask — "us နဲ့လဲပေး" (live
         # test 2026-12-03 05:57) must answer "US ဆာဗာ မရှိဘူး",
         # not start a swap; user 2026-12-03 05:59: SG/JP/TH ပဲရတယ်.)
-        asked = ctx.get("server_asked") or "အဲ့ ဆာဗာ"
+        asked = ctx.get("server_asked") or "အဲ့"
         return ("reply_only",
                 [f"{head}၊ {asked} ဆာဗာ မရှိပါဘူးဗျ 😅 SG / JP / TH ၃ ခုပဲ "
                  f"ရှိပါတယ်နော် — ဘယ်ဆာဗာ ယူမလဲနော်။"],
@@ -2146,6 +2200,14 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("reply_only",
                 [f"{head}၊ ဘာလေး မတွေ့တာလဲနော် — အစမ်းကီးလေးလား၊ "
                  f"ဝယ်ထားတဲ့ ကီးလေးလား။ ပြောပေးပါဗျ 😊"], None)
+    if "mytel_ask" in intents:
+        # (v1.2.15, live 2026-12-03 05:49) Mytel Pay is not
+        # accepted — say so plainly, then the two methods that are.
+        # Checked BEFORE payment_methods: "mytelpay" fires both.
+        return ("reply_only",
+                [f"{head}၊ Mytel Pay မရပါဘူးဗျ — KPay နဲ့ Wave ပဲ "
+                 f"ရပါတယ်နော် 😊\n\n" + PAYMENT_DETAILS],
+                None)
     if "payment_methods" in intents:
         # (v1.2.10, live 2026-12-03 23:17: "ဘာနဲ့ငွေပို့ရမလဲ" mid-buy-flow
         # got the generic fallback — no rule matched and the AI call

@@ -1306,6 +1306,10 @@ _ANSWERABLE_WHILE_WAITING = {
     # while waiting gets its policy answer too — both are real
     # questions with reply_only answers, never a checking line.
     "credit_duration", "late_pay",
+    # v1.2.15: a farewell or a Mytel Pay question while waiting
+    # gets its answer too — never the checking line, never the
+    # slip nudge.
+    "goodbye", "mytel_ask",
 }
 
 

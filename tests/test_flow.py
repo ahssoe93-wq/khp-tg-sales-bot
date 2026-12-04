@@ -1763,7 +1763,7 @@ class TestVersionCommandV1212(FlowTestCase):
         self._run_version(FakeUser(uid=OWNER_ID, first_name="Owner"))
         self.assertEqual(len(self.bot.sent), 1)
         reply = self.bot.sent[0][1]
-        self.assertIn("v1.2.14", reply)
+        self.assertIn("v1.2.15", reply)
         self.assertIn("seed txns: 148", reply)
         self.assertIn("runtime txns: 124", reply)
         self.assertIn("state ထဲ ထုတ်ပြီးသား ကီး: 0", reply)
@@ -2120,3 +2120,61 @@ class TestCreditDurationLatePayV1214(FlowTestCase):
         self.assertTrue(any("သတိပေး" in t for t in texts))
         self.assertTrue(any("နောက်ဆုံးထား" in t for t in texts))
         self.assertFalse(e.get("deleted"))
+
+
+class TestTeachingV1215(FlowTestCase):
+    """v1.2.15 — daily teaching 2026-12-04: Dec 3-4 @KHP25 phrases
+    replayed end to end through on_text."""
+
+    def test_polite_buy_form_starts_buy_flow(self):
+        # Thar Latt 2026-12-03 20:18: "Key အသစ်ဝယ်ပါမယ်".
+        self._text("Key အသစ်ဝယ်ပါမယ်")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
+
+    def test_trial_take_starts_buy_flow(self):
+        # H Mk 2026-12-03 17:00: "အဲ့တာယူ" after trialing.
+        self._text("အဲ့တာယူ")
+        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
+
+    def test_goodbye_while_awaiting_slip(self):
+        # "တာတာပါ" mid-buy: farewell, never the slip nudge, never
+        # a plan declaration; the waited-for slip stays waited for.
+        self._text("ဝယ်မယ်")
+        self._text("3လ")
+        self._text("SG")
+        self.assertTrue(self._customer().get("awaiting_slip"))
+        self._text("တာတာပါ")
+        self.assertIn("တာတာ", self.bot.sent[-1][1])
+        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
+        self.assertNotIn("ယူမယ်နော်", self.bot.sent[-1][1])
+        # The plan prompt appears exactly once in the whole
+        # conversation — the legitimate ask_slip prompt, never
+        # re-declared by the farewell.
+        self.assertEqual(self._plan_prompt_count(), 1)
+        self.assertTrue(self._customer().get("awaiting_slip"))
+
+    def test_mytel_question_answers_directly(self):
+        # Live 2026-12-03 05:49: "mytel ရလား".
+        self._text("mytel ရလား")
+        self.assertIn("Mytel Pay မရပါဘူး", self.bot.sent[-1][1])
+        self.assertIn("09763423467", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
+
+    def test_repeat_frustration_asks_to_repeat(self):
+        # Nway Oo Aung 2026-12-03 15:00.
+        self._text("ခဏခဏ ပြန်ဖြေနေရတယ်")
+        self.assertIn("ပြန်ပြောပေးပါလား", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
+
+    def test_what_are_you_saying_gets_confused_reply(self):
+        # H Mk 2026-12-03 17:00: "ဘာတွေပြောနေတာလဲ".
+        self._text("ဘာတွေပြောနေတာလဲ")
+        self.assertIn("ရှင်းပြတာ မရှင်းဘူး", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
+
+    def test_which_server_lists_servers(self):
+        self._text("ဘယ်ဆာဗာ")
+        self.assertIn("ဆာဗာ ၃ ခု", self.bot.sent[-1][1])
+        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
