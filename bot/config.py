@@ -16,7 +16,7 @@ OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "KHP25")
 
 # Bot version — bump on every release. /version reports it, so a
 # stale process on the VPS is visible from the chat alone.
-VERSION = "1.2.15"
+VERSION = "1.2.16"
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "data"))
 STATE_PATH = os.environ.get(

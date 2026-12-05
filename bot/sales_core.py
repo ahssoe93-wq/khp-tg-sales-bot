@@ -1235,6 +1235,20 @@ def classify(text, has_photo=False):
     # the buy flow with renewal wording.
     if has(t, "သက်တမ်းတိုး", "ထပ်တိုး", "renew", "extend"):
         out.add("renew")
+    # Longer than 3 months (v1.2.16, live 2026-12-04 22:49: Nwe Lay
+    # "3လထက်တိုးချင်လို kpy ပြန်ပေးပါအုံး ဈေးရောဘယ်လောက်လဲ" got
+    # only the price list — no answer to the extension question,
+    # no KPay number. One key is max 3 months; "ထက်တိုး" is the
+    # beyond-3-months ask, never a plain renewal. A 4–9 month
+    # number with a buy/extend word is the same ask; "လပိုင်း"
+    # (a calendar month) is excluded, so "၄ လပိုင်းမှာ ယူမယ်"
+    # never fires this.
+    _extend = has(t, "ထက်တိုး", "ထက်ပို", "လထက်", "ပိုတိုး")
+    _long_months = ("လပိုင်း" not in t
+                    and bool(re.search(r"[၄၅၆၇၈၉4-9]\s*လ", t))
+                    and has(t, "ယူ", "ဝယ်", "တိုး", "လို"))
+    if _extend or _long_months:
+        out.add("extend_beyond")
     if has(t, "လက်ဆောင်", "gift", "အလကား"):
         out.add("gift")
     if has(t, "GB စစ်", "GBစစ်", "gb စစ်", "ဘယ် GB", "check gb",
@@ -1265,6 +1279,11 @@ def classify(text, has_photo=False):
     if has(t, "မတွေ့ဘူး", "မတွေ့ပါ", "ရှာမတွေ့", "မတွေ့သေး",
            "မတွေ့လို့"):
         out.add("cant_find")
+    # "Check it for me" (v1.2.16, live 2026-12-04 22:53: Nwe Lay
+    # "စစ်ကြည့်အုံးနော်" after sending a slip got the unknown
+    # fallback — a check request, never "don't understand").
+    if has(t, "စစ်ကြည့်", "စစ်ပေး", "စစ်ကြည့်ပေး"):
+        out.add("check_ask")
     # Purpose questions (SBH II): what the key is FOR decides the
     # server — TikTok Japan -> JP, Thai location / games -> TH. Only
     # when the message ASKS (buy / "ရလား" / "လို့ရ") — a plain
@@ -1336,7 +1355,23 @@ def classify(text, has_photo=False):
            # the bot serves all three trial keys and cannot know
            # which one was tried).
            "ဝယ်ပါမယ်", "ဝယ်ချင်ပါတယ်",
-           "အဲ့တာယူ", "အဲ့ဒါယူ", "အဲ့တာပဲယူ", "အဲ့ဒါပဲယူ"):
+           "အဲ့တာယူ", "အဲ့ဒါယူ", "အဲ့တာပဲယူ", "အဲ့ဒါပဲယူ",
+           # (v1.2.16) Dec 4 @KHP25: "ယူချင်တယ်" (want to take)
+           # and "ယူလို့ရ" (can I take it — Htet Lin Aung
+           # "အခု ယူလို့ရလား") are the same buy ask.
+           "ယူချင်တယ်", "ယူလို့ရ"):
+        out.add("buy")
+    # (v1.2.16) Dec 4 @KHP25: "Key. လုပ်ပေးပါဦး" (Naing Htay Lin
+    # 13:00 — "please make the key") and "ကီး ထုတ်ပေး" got the
+    # unknown fallback — "လုပ်ပေး"/"ထုတ်ပေး" is how buyers ask for
+    # a key to be issued. Guarded: with "အစမ်း" present it is a
+    # trial-key ask ("အစမ်းကီး ထုတ်ပေးပါဦး"), never a purchase.
+    # Bare "ထုတ်ပေးပါဦး" is deliberately NOT here at all: without
+    # ကီး/key it is ambiguous with the trial ask.
+    if "အစမ်း" not in t and has(t, "ကီးလုပ်ပေး", "ကီး လုပ်ပေး",
+                                 "key လုပ်ပေး", "ကီးထုတ်ပေး",
+                                 "ကီး ထုတ်ပေး", "key ထုတ်ပေး",
+                                 "လုပ်ပေးပါဦး"):
         out.add("buy")
     if has(t, "ဈေး", "စျေး", "price", "ဘယ်လောက်"):
         out.add("price")
@@ -1403,13 +1438,28 @@ def classify(text, has_photo=False):
         out.add("complaint")
     # "It works now" — a customer confirming the key connects. Must
     # NOT match "အဆင်မပြေ" (guarded by the မပြေ check).
+    # (v1.2.16) Dec 4 @KHP25: Closer TOme "ရပီ မှားချိတ်တာ" (got it,
+    # had connected wrongly — self-resolved) got the unknown
+    # fallback. The short "ရပီ"/"ရပြီ"/"ရပါပြီ" (got it) is the
+    # same confirmation in fewer words; "မှားချိတ်" (connected
+    # wrongly) implies it works now.
     if "မပြေ" not in t and has(t, "အဆင်ပြေတယ်", "အဆင်ပြေသွားပြီ",
                                 "သုံးလို့ရတယ်", "ရသွားပြီ", "ချိတ်ရပြီ",
-                                "ချိတ်သွားပြီ", "သုံးရပြီ"):
+                                "ချိတ်သွားပြီ", "သုံးရပြီ",
+                                "ရပီ", "ရပြီ", "ရပါပြီ", "မှားချိတ်"):
         out.add("works_ok")
     # One key on two phones? (real question from Soe Tint 2026-11-22)
+    # (v1.2.16) Dec 4 @KHP25: Naing Htay Lin asked for "2Device"
+    # and Su Sandar Tun asked "၂ ယောက် သုံးလို့ရလား" (can two
+    # people use it) — both got the unknown fallback. The same
+    # reply answers both: one key, shared GB pool. "device" alone
+    # is deliberately NOT a keyword — "device မှာ မပေါ်ဘူး" is a
+    # not-working complaint, not a sharing question.
     if has(t, "ဖုန်း ၂ လုံး", "ဖုန်း 2 လုံး", "ဖုန်းနှစ်လုံး",
-           "ဖုန်း နှစ်လုံး", "ဖုန်းဘယ်နှစ်လုံး", "ဖုန်း ဘယ်နှစ်လုံး"):
+           "ဖုန်း နှစ်လုံး", "ဖုန်းဘယ်နှစ်လုံး", "ဖုန်း ဘယ်နှစ်လုံး",
+           "2 device", "2device", "device 2", "device ၂", "၂ device",
+           "device နှစ်",
+           "၂ ယောက်", "2 ယောက်", "နှစ်ယောက်"):
         out.add("multi_device")
     # Mytel Pay (v1.2.15, live 2026-12-03 05:49: "mytel ရလား" got
     # the unknown fallback once Gemini was removed — a payment
@@ -1436,7 +1486,10 @@ def classify(text, has_photo=False):
     if has(t, "ငွေပို့", "ငွေလွှဲ", "ဘယ်လိုပေး", "ပိုက်ဆံ", "kpay",
            "wave", "payment", "ဘာနဲ့ပေး", "ဘာနဲ့လွှဲ", "ဘယ်လိုလွှဲ",
            "ငွေပေးနည်း", "လွှဲနည်း", "ဘယ်အကောင့်", "အကောင့်နံပါတ်",
-           "how to pay", "ဖေး", "pay", "နံပါတ်", "လွှဲ"):
+           "how to pay", "ဖေး", "pay", "နံပါတ်", "လွှဲ",
+           # (v1.2.16) "kpy" — the customer's shorthand/typo for
+           # KPay (Nwe Lay 2026-12-04 22:49: "kpy ပြန်ပေးပါအုံး").
+           "kpy"):
         out.add("payment_methods")
     if has(t, "kpay", "wave", "ငွေလွှဲ", "ဘယ်လိုပေး", "how to pay",
            "payment", "slip"):
@@ -1447,6 +1500,15 @@ def classify(text, has_photo=False):
            # "ဘာဆာဗာတွေရလဲ".
            "ဘယ်ဆာဗာ"):
         out.add("servers_ask")
+    # Key availability (v1.2.16, live 2026-12-04: Htet Lin Aung
+    # "SG key ရှိသေးလား" / "key ရောင်းသေးလား" got the unknown
+    # fallback — asking whether keys are available NOW, not the
+    # price list). Guarded: "မရှိသေးလား" (isn't it there yet) and
+    # "မရောင်းသေးလား" are key-not-received questions, never this.
+    if ("မရှိ" not in t and "မရောင်း" not in t
+            and has(t, "ရှိသေးလား", "ရောင်းသေးလား",
+                    "ရောင်းနေသေးလား")):
+        out.add("availability")
     if has(t, "နေကောင်း"):
         out.add("how_are_you")
     if has(t, "ဘာတွေလဲ", "ဘာလဲကွာ", "ဘာလဲ", "ဘာတုန်း",
@@ -2135,6 +2197,20 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("ask_key_name",
                 [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 ဘယ်သူ့နာမည်နဲ့ ထုတ်ပေးရမလဲနော် — "
                  f"နာမည်လေး ပြောပေးပါဗျ။"], None)
+    if "extend_beyond" in intents:
+        # (v1.2.16, live 2026-12-04 22:49) One key is max 3 months
+        # — say so plainly, then the prices AND the payment
+        # numbers (the customer asked for both), then ask
+        # server/months. Checked before renew/buy: "၄ လ ယူမယ်"
+        # is not a 4-month plan, it is this question.
+        return ("reply_only",
+                [f"{head}၊ ကီးတစ်ခုက အများဆုံး ၃ လအထိပဲ ရပါတယ်ဗျ 😊 "
+                 f"၃ လထက်ပိုပြီး တစ်ခါတည်း ယူလို့မရဘူးနော် 🙏 "
+                 f"၃ လ ယူပြီးရင် သက်တမ်းကုန်ခါနီးကျ ထပ်တိုးလို့ရပါတယ်ဗျ။\n\n"
+                 f"{price_short()}\n\n"
+                 f"{PAYMENT_DETAILS}\n\n"
+                 f"ဘယ်နှစ်လ ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။"],
+                None)
     if "renew" in intents:
         # "သက်တမ်းထပ်တိုးချင်လို့ပါ" — extend the key. Same shape as
         # a buy (fresh key, same name, new expiry), so mirror the
@@ -2200,6 +2276,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("reply_only",
                 [f"{head}၊ ဘာလေး မတွေ့တာလဲနော် — အစမ်းကီးလေးလား၊ "
                  f"ဝယ်ထားတဲ့ ကီးလေးလား။ ပြောပေးပါဗျ 😊"], None)
+    if "check_ask" in intents:
+        # (v1.2.16, live 2026-12-04 22:53) "စစ်ကြည့်အုံးနော်" —
+        # ask WHAT to check (slip or key); never the fallback,
+        # and never promise a slip is being checked when it is not.
+        return ("reply_only",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 ဘာလေး စစ်ပေးရမလဲနော် — "
+                 f"slip လေးလား၊ ကီးလေးလား။ ပြောပေးပါဗျ 🙏"], None)
     if "mytel_ask" in intents:
         # (v1.2.15, live 2026-12-03 05:49) Mytel Pay is not
         # accepted — say so plainly, then the two methods that are.
@@ -2262,6 +2345,21 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  f"🇯🇵 JP — လိုင်းကောင်းတယ်\n"
                  f"🇹🇭 TH — လိုင်းကောင်းတယ်\n\n"
                  f"ဘယ်ဆာဗာ ယူမလဲနော်။"], None)
+    if "availability" in intents:
+        # (v1.2.16, live 2026-12-04) "SG key ရှိသေးလား" — are keys
+        # available now? Yes: all three servers, right now. Name
+        # the asked server when the message named one.
+        asked = ctx.get("text_server")
+        if asked:
+            line = (f"{head}၊ {asked} ကီးလေး အခု ရှိပါတယ်ဗျ 😊 "
+                    f"ယူလို့ရပါတယ်နော်။\n\n{price_short()}\n\n"
+                    f"ဘယ်နှစ်လ ယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ။")
+        else:
+            line = (f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 အခု ယူလို့ရပါတယ်နော် — "
+                    f"SG / JP / TH ၃ ခုလုံး ရှိပါတယ်ဗျ။\n\n"
+                    f"{price_short()}\n\n"
+                    f"ဘယ်ဆာဗာ ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။")
+        return ("reply_only", [line], None)
     if "line_quality" in intents:
         # "လိုင်းကောင်းလား" (SBH II Tin Myo Naing) — the line IS good,
         # with the honest caveat that the customer's own line can be

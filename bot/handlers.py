@@ -1310,6 +1310,10 @@ _ANSWERABLE_WHILE_WAITING = {
     # gets its answer too — never the checking line, never the
     # slip nudge.
     "goodbye", "mytel_ask",
+    # v1.2.16: an availability / beyond-3-months / check-request /
+    # sharing question while waiting gets its answer too — all are
+    # real questions with reply_only answers.
+    "availability", "extend_beyond", "check_ask", "multi_device",
 }
 
 

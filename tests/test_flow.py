@@ -1763,7 +1763,7 @@ class TestVersionCommandV1212(FlowTestCase):
         self._run_version(FakeUser(uid=OWNER_ID, first_name="Owner"))
         self.assertEqual(len(self.bot.sent), 1)
         reply = self.bot.sent[0][1]
-        self.assertIn("v1.2.15", reply)
+        self.assertIn("v1.2.16", reply)
         self.assertIn("seed txns: 148", reply)
         self.assertIn("runtime txns: 124", reply)
         self.assertIn("state ထဲ ထုတ်ပြီးသား ကီး: 0", reply)

@@ -2303,3 +2303,178 @@ class TestCreateTimeoutRecoveryV1215(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIsNone(link)
         self.assertIn("timed out", err)
+
+
+class TestTeachingV1216(unittest.TestCase):
+    """v1.2.16 — daily teaching 2026-12-05 (watermark 2026-12-03):
+    Dec 4 @KHP25 phrases that still hit the unknown fallback."""
+
+    def _decide(self, intents, ctx=None, months=None, server=None):
+        return core.decide({"name": "Test", "form": None}, intents,
+                           months, server, None, ctx or {})
+
+    # ---- buy: "make the key" / "can I take it now" ---------------
+    def test_issue_key_forms_classify_buy(self):
+        # Naing Htay Lin 2026-12-04 13:00: "Key. လုပ်ပေးပါဦး"
+        # (please make the key) got the unknown fallback.
+        for t in ("Key. လုပ်ပေးပါဦး", "ကီး ထုတ်ပေးပါ",
+                  "ကီး လုပ်ပေးပါ", "ကီးထုတ်ပေးပါ"):
+            self.assertIn("buy", core.classify(t), t)
+
+    def test_take_now_forms_classify_buy(self):
+        # Htet Lin Aung 2026-12-04: "အခု ယူလို့ရလား" (can I take
+        # it now) got the unknown fallback.
+        for t in ("အခု ယူလို့ရလား", "ယူလို့ရလား", "ယူချင်တယ်"):
+            self.assertIn("buy", core.classify(t), t)
+
+    def test_take_now_starts_buy_flow(self):
+        action, replies, _p = self._decide(
+            core.classify("အခု ယူလို့ရလား"))
+        self.assertEqual(action, "ask_months")
+        self.assertIn("ဘယ်နှစ်လ", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    def test_trial_issue_form_stays_trial(self):
+        # Bare "ထုတ်ပေးပါဦး" is deliberately NOT a buy keyword:
+        # "အစမ်းကီး ထုတ်ပေးပါဦး" is a trial ask, not a purchase.
+        self.assertIn("trial", core.classify("အစမ်းကီး ထုတ်ပေးပါဦး"))
+        self.assertNotIn("buy", core.classify("အစမ်းကီး ထုတ်ပေးပါဦး"))
+
+    # ---- multi_device: 2 devices / 2 people ----------------------
+    def test_two_device_classifies(self):
+        # Naing Htay Lin 2026-12-04: "2Device" got the fallback.
+        for t in ("2 device ရလား", "2Device", "device 2 လုံး",
+                  "၂ device ရ"):
+            self.assertIn("multi_device", core.classify(t), t)
+
+    def test_two_people_classifies_multi_device(self):
+        # Su Sandar Tun 2026-12-04: "၂ ယောက် သုံးလို့ရလား" (can
+        # two people use it) got the unknown fallback.
+        for t in ("၂ ယောက် သုံးလို့ရလား", "2 ယောက် သုံးလို့ရလား",
+                  "နှစ်ယောက် သုံးလို့ရလား"):
+            self.assertIn("multi_device", core.classify(t), t)
+
+    def test_multi_device_reply_covers_sharing(self):
+        action, replies, _p = self._decide({"multi_device"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("ဖုန်း ၂ လုံး", replies[0])
+        self.assertIn("မျှသုံး", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    def test_device_alone_is_not_multi_device(self):
+        # "device မှာ မပေါ်ဘူး" is a not-working complaint, not a
+        # sharing question — bare "device" must not fire this.
+        self.assertNotIn("multi_device",
+                         core.classify("device မှာ မပေါ်ဘူး"))
+
+    # ---- works_ok: short "got it" --------------------------------
+    def test_got_it_classifies_works_ok(self):
+        # Closer TOme 2026-12-04: "ရပီ မှားချိတ်တာ" (got it, had
+        # connected wrongly — self-resolved) got the fallback.
+        for t in ("ရပီ", "ရပြီ", "ရပါပြီ", "ရပီ မှားချိတ်တာ",
+                  "မှားချိတ်တာ ရသွားပြီ"):
+            self.assertIn("works_ok", core.classify(t), t)
+
+    def test_got_it_replies_warm_not_fallback(self):
+        action, replies, _p = self._decide({"works_ok"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("ဝမ်းသာ", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    # ---- availability: "is a key available now" ------------------
+    def test_availability_classifies(self):
+        # Htet Lin Aung 2026-12-04: "SG key ရှိသေးလား" /
+        # "key ရောင်းသေးလား" got the unknown fallback.
+        for t in ("SG key ရှိသေးလား", "key ရောင်းသေးလား",
+                  "ကီး ရောင်းနေသေးလား"):
+            self.assertIn("availability", core.classify(t), t)
+
+    def test_availability_guard(self):
+        # "ကီး မရှိသေးလား" (isn't the key there yet) is a
+        # key-not-received question, never availability.
+        self.assertNotIn("availability",
+                         core.classify("ကီး မရှိသေးလား"))
+
+    def test_availability_reply_names_server(self):
+        _a, replies, _p = self._decide(
+            {"availability"}, ctx={"text_server": "SG"})
+        self.assertIn("SG ကီးလေး အခု ရှိပါတယ်ဗျ", replies[0])
+        self.assertIn("၄,၀၀၀", replies[0])
+
+    def test_availability_reply_generic(self):
+        _a, replies, _p = self._decide({"availability"})
+        self.assertIn("SG / JP / TH ၃ ခုလုံး ရှိပါတယ်ဗျ", replies[0])
+        self.assertIn("၁၀,၀၀၀", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    # ---- extend_beyond: longer than 3 months ---------------------
+    def test_extend_beyond_classifies(self):
+        # Nwe Lay 2026-12-04 22:49: "3လထက်တိုးချင်လို kpy
+        # ပြန်ပေးပါအုံး ဈေးရောဘယ်လောက်လဲ" got only the price
+        # list — no extension answer, no KPay number.
+        t = "3လထက်တိုးချင်လိုkpyပြန်ပေးပါအုံးဈေးရောဘယ်လောက်လဲ"
+        intents = core.classify(t)
+        self.assertIn("extend_beyond", intents)
+        self.assertIn("price", intents)
+        self.assertIn("payment_methods", intents)
+
+    def test_long_months_classify_extend_beyond(self):
+        for t in ("၄ လ ယူမယ်", "၆ လ ယူချင်တယ်", "၅ လ လိုချင်တယ်"):
+            self.assertIn("extend_beyond", core.classify(t), t)
+
+    def test_extend_beyond_beats_buy(self):
+        # "၆ လ ယူချင်တယ်" is both a buy ask and a beyond-3-months
+        # question — the limit answer wins, never a 1–3 month flow.
+        _a, replies, _p = self._decide(
+            core.classify("၆ လ ယူချင်တယ်"))
+        self.assertIn("၃ လအထိပဲ", replies[0])
+        self.assertIn("09763423467", replies[0])
+        self.assertIn("09668560403", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    def test_extend_beyond_does_not_fire(self):
+        # A plain 3-month buy and a plain renewal are not this.
+        self.assertNotIn("extend_beyond", core.classify("၃ လ ယူမယ်"))
+        self.assertNotIn("extend_beyond",
+                         core.classify("သက်တမ်းထပ်တိုးချင်လို့ပါ"))
+        # A calendar month ("၄ လပိုင်း") is not a 4-month plan.
+        self.assertNotIn("extend_beyond",
+                         core.classify("၄ လပိုင်းမှာ ယူမယ်"))
+
+    def test_renew_still_classifies(self):
+        self.assertIn("renew",
+                      core.classify("သက်တမ်းထပ်တိုးချင်လို့ပါ"))
+
+    # ---- check_ask: "check it for me" ----------------------------
+    def test_check_ask_classifies(self):
+        # Nwe Lay 2026-12-04 22:53: "စစ်ကြည့်အုံးနော်" after
+        # sending a slip got the unknown fallback.
+        for t in ("စစ်ကြည့်အုံးနော်", "စစ်ပေးပါဦး"):
+            self.assertIn("check_ask", core.classify(t), t)
+
+    def test_check_ask_replies_asking_what(self):
+        action, replies, _p = self._decide({"check_ask"})
+        self.assertEqual(action, "reply_only")
+        self.assertIn("ဘာလေး စစ်ပေး", replies[0])
+        self.assertNotIn("နားမလည်လို့", replies[0])
+
+    def test_gb_check_beats_check_ask(self):
+        # "GB စစ်ပေးပါ" is a GB question first — the check_ask
+        # branch must never swallow it.
+        intents = core.classify("GB စစ်ပေးပါ")
+        self.assertIn("gb_check", intents)
+        _a, replies, _p = self._decide(intents)
+        self.assertIn("Outline app", replies[0])
+
+    # ---- kpy shorthand --------------------------------------------
+    def test_kpy_classifies_payment_methods(self):
+        self.assertIn("payment_methods",
+                      core.classify("kpy ပြန်ပေးပါအုံး"))
+
+    # ---- deliberately untaught ------------------------------------
+    def test_garbled_message_stays_unknown(self):
+        # Nwe Lay 2026-12-04 22:52: "မကုန်သေကြိုပိဝာ်ထား" is too
+        # garbled to teach — the fallback (ask to repeat) is the
+        # honest answer, not a guessed intent.
+        self.assertEqual(core.classify("မကုန်သေကြိုပိဝာ်ထား"),
+                         {"unknown"})
