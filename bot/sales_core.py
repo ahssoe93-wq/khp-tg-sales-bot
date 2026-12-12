@@ -1045,7 +1045,11 @@ def norm(text):
     # (see has()): stacks ("မင်္ဂလာ", "အိန္ဒိယ") canonicalize
     # identically on both sides, so they still match. norm()
     # feeds matching only — the original text is displayed.
-    return _canon(text).strip()
+    # (v1.2.17) Zero-width joiner/non-joiner stripped too: a ZWNJ
+    # inside "အဆင်‌မပြေ" (live 2026-12-09) broke every keyword
+    # spanning it — same robustness class as the virama fix.
+    return _canon(text).replace("\u200c", "").replace(
+        "\u200d", "").strip()
 
 
 def has(text, *words):
@@ -1053,11 +1057,58 @@ def has(text, *words):
     return any(_canon(w) in t for w in words)
 
 
+# Server-code match (v1.2.17): \b fails on glued forms — "KeyကSg",
+# "SG3လစာ", "SGနဲ့" (Burmese suffix glued to the code) all returned
+# None. A code counts when no Latin letter touches it; MSG / SGT /
+# WITH / THAI stay blocked. Flag emoji and country names count too
+# ("🇸🇬 server ပဲယူပါမယ်", "Japan တစ်လစာ"), as do spaced letters
+# ("J P ထဲက").
+_SERVER_CODE_RE = r"(?<![A-Za-z])(JP|TH|SG)(?![A-Za-z])"
+_SERVER_FLAGS = {"\U0001F1F8\U0001F1EC": "SG",
+                 "\U0001F1EF\U0001F1F5": "JP",
+                 "\U0001F1F9\U0001F1ED": "TH"}
+_SERVER_NAMES = (("japan", "JP"), ("ဂျပန်", "JP"),
+                 ("singapore", "SG"), ("စင်ကာပူ", "SG"),
+                 ("thailand", "TH"), ("ထိုင်း", "TH"))
+
+
+def _server_hits(text):
+    """(position, server) for every server mention, oldest first."""
+    t = norm(text)
+    hits = []
+    for m in re.finditer(_SERVER_CODE_RE, t.upper()):
+        hits.append((m.start(), m.group(1)))
+    for flag, srv in _SERVER_FLAGS.items():
+        start = 0
+        while True:
+            i = t.find(flag, start)
+            if i < 0:
+                break
+            hits.append((i, srv))
+            start = i + len(flag)
+    low = t.lower()
+    for name, srv in _SERVER_NAMES:
+        start = 0
+        while True:
+            i = low.find(_canon(name), start)
+            if i < 0:
+                break
+            hits.append((i, srv))
+            start = i + len(name)
+    # Spaced single letters: "J P" / "S G" / "T H" as whole tokens.
+    for m in re.finditer(r"(?<![A-Za-z])([JST])\s([PGH])(?![A-Za-z])",
+                         t.upper()):
+        code = m.group(1) + m.group(2)
+        if code in ("JP", "SG", "TH"):
+            hits.append((m.start(), code))
+    hits.sort()
+    return hits
+
+
 def detect_server_latest(text):
     """Most recent server mention in the (oldest-first) text, or None."""
-    t = norm(text).upper()
-    hits = re.findall(r"\b(JP|TH|SG)\b", t)
-    return hits[-1] if hits else None
+    hits = _server_hits(text)
+    return hits[-1][1] if hits else None
 
 
 def detect_months_latest(text):
@@ -1067,7 +1118,9 @@ def detect_months_latest(text):
     for m in re.finditer(
             r"([၃3])\s*လ|([၂2])\s*လ|([၁1])\s*လ"
             r"|\b([123])\s*(?:months?|mo)\b"
-            r"|(" "\u101e\u102f\u1036\u1038" r")\s*လ|(နှစ်)\s*လ|(တစ်)\s*လ"
+            # (v1.2.17) "သုံး" = three, but "သုံးလို့" is the verb
+            # "to use" — "သုံးလို့ရတယ်" gave a phantom 3 months.
+            r"|(" "\u101e\u102f\u1036\u1038" r"(?!လို့))\s*လ|(နှစ်)\s*လ|(တစ်)\s*လ"
             r"|\b(three)\s+months?\b|\b(two)\s+months?\b"
             r"|\b(one)\s+months?\b", t):
         for i in (1, 2, 3, 4):
@@ -1094,7 +1147,8 @@ def detect_months(text):
         return int(t)
     if t in ("၁", "၂", "၃"):
         return {"၁": 1, "၂": 2, "၃": 3}[t]
-    if (re.search(r"[၃3]\s*လ", t) or re.search("\u101e\u102f\u1036\u1038" r"\s*လ", t)
+    if (re.search(r"[၃3]\s*လ", t)
+            or re.search("\u101e\u102f\u1036\u1038" r"(?!လို့)\s*လ", t)
             or re.search(r"\b3\s*(months?|mo)\b", t, re.I)
             or re.search(r"\bthree\s+months?\b", t, re.I)):
         return 3
@@ -1106,17 +1160,33 @@ def detect_months(text):
             or re.search(r"\b1\s*(months?|mo)\b", t, re.I)
             or re.search(r"\bone\s+months?\b", t, re.I)):
         return 1
+    # (v1.2.17) Glued server+months: "SG1" / "SG 2 key" (code+digit
+    # is the plan length) and the "2စာ" typo for "2လစာ". Only the
+    # code-anchored digit counts — "key 2 ခု" (2 keys) never does.
+    m = re.search(r"(?<![A-Za-z])(?:JP|TH|SG)\s*([123])"
+                  r"(?![0-9]|\s*(?:ယောက်|ခု|လုံး))", t.upper())
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?<![0-9၃၂၁])([123])စာ", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?<![0-9၃၂၁])([၃၂၁])စာ", t)
+    if m:
+        return {"၃": 3, "၂": 2, "၁": 1}[m.group(1)]
     return None
 
 
 def detect_server(text):
-    t = norm(text).upper()
-    if re.search(r"\bJP\b", t):
-        return "JP"
-    if re.search(r"\bTH\b", t):
-        return "TH"
-    if re.search(r"\bSG\b", t):
-        return "SG"
+    hits = _server_hits(text)
+    if not hits:
+        return None
+    # Historical priority JP > TH > SG when several are named
+    # ("SGနဲ့ JP ဘယ်ဟာပိုကောင်း" is a comparison, not a choice —
+    # the which_better reply answers it either way).
+    found = {srv for _pos, srv in hits}
+    for srv in ("JP", "TH", "SG"):
+        if srv in found:
+            return srv
     return None
 
 
@@ -1179,8 +1249,14 @@ def classify(text, has_photo=False):
         out.add("slip")
     if not t and has_photo:
         return out
-    if has(t, "မယူတော့ဘူး", "ပိတ်လိုက်", "မလိုတော့ဘူး", "cancel",
-           "မယူဘူး", "မပေးတော့ဘူး"):
+    # (v1.2.17) A "လား" question is never a refusal:
+    # "လက်ဆောင် key မပေးတော့ဘူးလား" asks whether the gift key
+    # stopped — the refusal reply ("keys closed, no payment
+    # needed") must never answer it.
+    if "လား" not in t and has(
+            t, "မယူတော့ဘူး", "ပိတ်လိုက်", "မလိုတော့ဘူး", "cancel",
+            "မယူဘူး", "မပေးတော့ဘူး", "မယူတော့ပါဘူး",
+            "မယူတော့ပါ"):
         # A "refusal" said with a laugh is a JOKE (SBH II: "မပေးတော့ဘူးကြာ 😄",
         # "အေးး အကြွေးဝယ်လို့ရတာဘကောင်းတယ် ပိုက်ဆံမပေးတော့ဘူးပေါ့") — never
         # delete keys for a joke. A genuine refusal has no laugh in it.
@@ -1198,13 +1274,21 @@ def classify(text, has_photo=False):
         out.add("unlimited")
     if has(t, "reseller", "ပြန်ရောင်း", "ကိုယ်စားလှယ်", "resell"):
         out.add("reseller")
-    if has(t, "ဘယ်သူလဲ", "who are you", "နံမည်", "ဘယ်သူ"):
+    if has(t, "ဘယ်သူလဲ", "who are you", "နံမည်", "ဘယ်သူ",
+           # (v1.2.17) "are you the usual seller?" / "remember me?"
+           "ရောင်းနေကျ", "အရင်အကို", "အရင်လူ",
+           "မှတ်မိလား", "မှတ်မိသေးလား"):
         out.add("whoami")
     if has(t, "လူလိမ်", "လိမ်လား", "လိမ်နေလား", "လိမ်ညာ", "scam"):
         out.add("scammer_ask")
-    if has(t, "robot", "စက်ရုပ်", " ai", "ai လား", "aiလား"):
+    if has(t, "robot", "စက်ရုပ်", " ai", "ai လား", "aiလား",
+           # (v1.2.17) "အက်မင်လား bot လား" / "Bot နဲ့ လားမသိ"
+           "bot လား", "bot နဲ့", "ဘော့"):
         out.add("ai_question")
-    if has(t, "အောင်မြင်ပါစေ", "အောင်မြင်ပါ"):
+    if has(t, "အောင်မြင်ပါစေ", "အောင်မြင်ပါ",
+           # (v1.2.17) "ရောင်းကောင်းပါစေ" — a well-wish, never
+           # the fallback (substring covers the long thanks line).
+           "ရောင်းကောင်းပါစေ"):
         out.add("blessing")
     if has(t, "good night", "အိပ်ပြီ", "အိပ်တော့မယ်"):
         out.add("goodnight")
@@ -1227,8 +1311,20 @@ def classify(text, has_photo=False):
     if has(t, "ကီးချိန်း", "ကီးချိန်းချင်တယ်", "ကီးလဲပေး", "ကီးလဲ",
            "change key", "key change", "change my key"):
         out.add("change_key")
-    if has(t, "လဲပေး", "ချိန်းပေး", "swap", "ပြောင်းပေး", "အစားထိုး"):
+    if has(t, "လဲပေး", "ချိန်းပေး", "swap", "ပြောင်းပေး", "အစားထိုး",
+           # (v1.2.17) Conditional swap: "လဲ ပေးလို့ အဆင်ပြေရင်
+           # ဝယ်ဆို ထပ်ဝယ်ပါမယ်" — the swap ask must not be lost
+           # to the buy price list (decide checks swap before buy).
+           "လဲပေးလို့", "လဲ ပေးလို့"):
         out.add("swap_ask")
+    # (v1.2.17) Swap consent: "အဆင်ပြေသလိုလုပ်ပါဗျ" / "အခြား
+    # ဆာဗာ လည်း ရတယ်" — agreeing to whatever swap the bot
+    # proposes. Its own intent so decide() can confirm warmly
+    # instead of the fallback.
+    if has(t, "အဆင်ပြေသလိုလုပ်ပါ", "အဆင်ပြေသလိုလုပ်",
+           "အခြားဆာဗာလည်း ရတယ်", "အခြား ဆာဗာ လည်း ရတယ်",
+           "တခြားဆာဗာလည်း ရတယ်"):
+        out.add("swap_consent")
     # Renewal / extension (v1.2.3, Gloria 2026-12-02:
     # "သက်တမ်းထပ်တိုးချင်လို့ပါ" got the unknown fallback). A
     # renewal is a fresh key under the same name, so decide() mirrors
@@ -1249,29 +1345,79 @@ def classify(text, has_photo=False):
                     and has(t, "ယူ", "ဝယ်", "တိုး", "လို"))
     if _extend or _long_months:
         out.add("extend_beyond")
-    if has(t, "လက်ဆောင်", "gift", "အလကား"):
+    if has(t, "လက်ဆောင်", "gift", "အလကား",
+           # (v1.2.17) The WEEKLY gift key: "အပါတ် free key
+           # လေးတစ်ချက်လောက်ပို့ပေးပါဦး" fired trial and would
+           # have sent trial keys. Gift is checked before trial
+           # in decide().
+           "အပါတ် free key", "အပါတ် key", "အပါတ်စဉ် key",
+           "အပတ် free key", "အပတ် key"):
         out.add("gift")
     if has(t, "GB စစ်", "GBစစ်", "gb စစ်", "ဘယ် GB", "check gb",
-           "gb ကျန်"):
+           "gb ကျန်",
+           # (v1.2.17) "gb ကုန်သွားတာလားဗျ စစ်ကြည့်ပေးပါဦး"
+           "gb ကုန်", "gb ကုန်သွား", "gb ကုန်ပြီ"):
         out.add("gb_check")
     # "Do I keep using the same code?" (v1.2.3, H Mk 2026-12-03
     # 05:00: "Code က အဲ့ code ပဲဆက်သုံးရမှာလား" got the unknown
     # fallback). A bought key is a NEW code — say so plainly.
     if has(t, "code ပဲဆက်သုံး", "code ပဲသုံး", "အဲ့ code ပဲ",
-           "same code", "code အတူတူ"):
+           "same code", "code အတူတူ",
+           # (v1.2.17) Post-swap "ဒါကိုပြောင်းသုံးရမှာလား"
+           "ပြောင်းသုံး", "ပြောင်းသုံးရမှာလား"):
         out.add("same_code_ask")
-    if has(t, "မရောက်", "မရသေး", "မပို့သေး", "မပေးသေး", "ရသေးဘူး"):
+    # (v1.2.17) Guards: the idiom "ဟိုမရောက် သည်မရောက်" (neither
+    # here nor there) is not a missing key, and "စမ်းရသေးဘူး"
+    # (haven't tried yet) contains "ရသေးဘူး" without meaning
+    # the key never arrived.
+    if not has(t, "ဟိုမရောက်", "ဟီုမရောက်", "စမ်းရသေး") and has(
+            t, "မရောက်", "မရသေး", "မပို့သေး", "မပေးသေး", "ရသေးဘူး",
+            # (v1.2.17) Key-anchored "key မရ" / "ကီး မရ" and
+            # "ကီးက ခုထိမရ" — not-received, never troubleshooting.
+            # "Key ကမရဘူး" does NOT contain "key မရ" and stays
+            # not_working, as does "key သုံးမရ".
+            "key မရ", "ကီး မရ", "keyမရ", "ကီးမရ",
+            "ခုထိမရ", "ထိမရ",
+            # Whereabouts: "အဝယ်ကီးဘယ်မှာလဲ" / "ဘယ်မှာလည် key က"
+            "ဘယ်မှာလဲ", "ဘယ်မှာလည်",
+            # "Key လေးရရင်ပေးပါအုံးရှင်"
+            "ရရင်ပေး", "ရရင် ပေးပါ"):
         out.add("key_not_received")
     if has(t, "မချိတ်", "ချိတ်မရ", "သုံးမရ", "လိုင်းမကောင်း",
            "နှေး", "slow", "not working", "doesn't work", "ချိတ်ပီးသုံးမရ",
-           "ချိတ်မရဘူး"):
+           "ချိတ်မရဘူး",
+           # (v1.2.17) "လိုင်မကောင်း" (no-း form), "လိုင်းမတတ်" /
+           # "မတတ်ဘူး" / "မတက်ဘူး" (line won't come up),
+           # "connected ပြနေပေမဲ့", error-screen forms.
+           "လိုင်မကောင်း", "မကောင်းဘူး", "လိုင်းမတတ်",
+           "မတတ်ဘူး", "မတက်ဘူး",
+           "connected ပြနေ", "error ပေါ်", "ဒီလိုပေါ်နေ",
+           # "ရဘူး" / "ရဘုး" (typos of မရဘူး) — guarded below
+           # against the "ရဘူးလား" availability question.
+           "ရဘုး"):
+        out.add("not_working")
+    if "ရဘူးလား" not in t and has(t, "ရဘူး"):
         out.add("not_working")
     # Bare "မရ" (doesn't work / can't) — but NOT when key_not_received
-    # already claimed it ("မရသေး" / "မရောက်" = key not arrived yet).
-    if "key_not_received" not in out and has(t, "မရ"):
+    # already claimed it ("မရသေး" / "မရောက်" = key not arrived yet),
+    # and NOT on an availability question ("မရတော့တာလား" = is it
+    # no longer available — v1.2.17).
+    if "key_not_received" not in out and has(t, "မရ") and not has(
+            t, "မရတော့တာလား", "မရတော့လား", "ရှိသေးလား",
+            "ရောင်းသေးလား"):
         out.add("not_working")
-    if has(t, "စမ်းသုံး", "trial", "အခမဲ့", "free", "စမ်းကြည့်",
-           "အစမ်းသုံး", "အစမ်း", "auto reply", "auto-reply"):
+    # (v1.2.17) Trial: never on "free vpn" (another app), and a
+    # mere MENTION of trial keys inside a complaint ("အစမ်းkey
+    # တွေသုံးလို့ရတယ် …keyကချိတ်မရလို့") is not a trial request —
+    # only an explicit ask gets trial keys.
+    if "free vpn" not in t and has(
+            t, "စမ်းသုံး", "trial", "အခမဲ့", "free", "စမ်းကြည့်",
+            "အစမ်းသုံး", "အစမ်း", "auto reply", "auto-reply",
+            # (v1.2.17) "မစမ်းရသေးဘူ" / "ဘယ်ဟာ စမ်းရမှာလဲ" /
+            # "ထိုင်း key ခဏသုံးချင်လို့ပါ" / "key စမ်းပြီးလို့"
+            "စမ်းရသေး", "မစမ်းရသေး", "စမ်းရမှာလား", "စမ်းရမှလား",
+            "စမ်းရမှာလဲ", "စမ်းရမှာ", "ခဏသုံး", "ခဏသုံးချင်",
+            "စမ်းပြီး", "ပြောင်းသုံးကြည့်"):
         out.add("trial")
     # "Can't find it" (v1.2.11, live 2026-12-03 23:32: "auto reply
     # စာမတွေ့ဘူး" got the generic fallback — a "can't find X" is
@@ -1282,8 +1428,22 @@ def classify(text, has_photo=False):
     # "Check it for me" (v1.2.16, live 2026-12-04 22:53: Nwe Lay
     # "စစ်ကြည့်အုံးနော်" after sending a slip got the unknown
     # fallback — a check request, never "don't understand").
-    if has(t, "စစ်ကြည့်", "စစ်ပေး", "စစ်ကြည့်ပေး"):
+    if has(t, "စစ်ကြည့်", "စစ်ပေး", "စစ်ကြည့်ပေး",
+           # (v1.2.17) "ကြည့်ပေးပါအုံးဗျ" / "Key ခြေနေလေးအကို"
+           "ကြည့်ပေးပါဦး", "ကြည့်ပေးပါဦး", "ကြည့်ပေး", "ကြည့်ပေး",
+           "ခြေနေ", "အခြေအနေ"):
         out.add("check_ask")
+    # (v1.2.17) Expiry question: "သက်တမ်းကုန်ပီလားကျိပေးပါဦး" /
+    # "သက်တမ်းကုန်ခါနီးကြောင့်လား" — asking whether the key has
+    # expired, never a buy (the price list must not answer it).
+    if has(t, "သက်တမ်းကုန်ပီလား", "သက်တမ်းကုန်ပြီလား",
+           "သက်တမ်းကုန်ခါနီး", "သက်တမ်းကုန်တာလား",
+           "သက်တမ်းကုန်မှာ", "ကျိပေးပါဦး", "ကျိပေး"):
+        out.add("expiry_ask")
+    # (v1.2.17) "အပေါ်ကkeyတွေမဟုတ်ဘူးလား" — are the keys above
+    # mine? Confirm and ask which one has trouble.
+    if "အပေါ်က" in t and "မဟုတ်ဘူးလား" in t:
+        out.add("key_confirm")
     # Purpose questions (SBH II): what the key is FOR decides the
     # server — TikTok Japan -> JP, Thai location / games -> TH. Only
     # when the message ASKS (buy / "ရလား" / "လို့ရ") — a plain
@@ -1297,7 +1457,17 @@ def classify(text, has_photo=False):
     # Buying for someone else (SBH II: "မိန်းမအတွက် SG ထုတ်ပေး") — the
     # key goes under THAT person's name, so the bot must ask for it.
     if has(t, "အတွက်") and has(t, "မိန်းမ", "သူငယ်ချင်း", "အစ်ကို",
-                                "အစ်မ", "ညီ", "ညီမ", "သူ့", "မိသား"):
+                                "အစ်မ", "ညီ", "ညီမ", "သူ့", "မိသား",
+                                # (v1.2.17) "သူများအတွက် ထက်ဝယ်ပေးတာ"
+                                "သူများ"):
+        out.add("buy_for_other")
+    # (v1.2.17) Buy-for-someone-else + choose-for-me delegation:
+    # "1 လ key အဆင်ပြေမယ်ထင်တာလေပို့ထားပေးပါအုံး iOS users
+    # တစ်ဦးကိုပေးချင်လို့" fired paid_claim ("ပို့ထား") and told a
+    # man who had NOT paid that payment was known. It is a
+    # buy-for-other: recommend, ask the recipient's name, slip
+    # first — paid_claim is suppressed for these forms below.
+    if has(t, "ပေးချင်လို့", "တစ်ဦးကိုပေး", "အဆင်ပြေမယ်ထင်တာ"):
         out.add("buy_for_other")
     # Debt question (SBH II: "အကြွေးဘယ်နှစ်ကီးပေးရမလဲ" -> itemised
     # list) — NOT a new credit request.
@@ -1311,6 +1481,21 @@ def classify(text, has_photo=False):
     if has(t, "ပိုကောင်း", "ဘယ်ဒါပိုကောင်း", "ဘယ်ဟာပိုကောင်း",
            "ဘယ်ဆာဗာပိုကောင်း"):
         out.add("which_better")
+    # (v1.2.17) Server choice / recommendation: "ဆာဗာဘယ်လို
+    # ရွေးရမလဲ", "SG ပဲ အကောင်းဆုံးမလား", "ဘယ်ဟာပိုအဆင်ပြေ
+    # မယ်လို့ထင်လဲ", "Mytel နဲ့ဘယ်ဟာအဆင်ပြေမလဲ" (which server
+    # works best on my network — never a Mytel Pay answer).
+    if has(t, "ဆာဗာဘယ်လိုရွေး", "ဆာဗာရွေးရမလဲ", "ဘယ်လိုရွေးရမလဲ",
+           "ဘယ်ဆာဗာကောင်း", "ဆာဗာဘယ်ဟာကောင်း",
+           "အကောင်းဆုံးမလား", "အကောင်းဆုံးလား",
+           "ဘယ်ဟာပိုအဆင်ပြေ", "ဘယ်ဟာပိုအစင်ပြေ",
+           "ဘယ်ဟာအဆင်ပြေမလဲ", "ဘယ်ဟာအဆင်ပြေနိုင်မလဲ"):
+        out.add("server_choice")
+    # (v1.2.17) Deictic server answer: "အပေါ်ဆုံးက" (+ "Svr") —
+    # the topmost one (SG in the trial list). Confirm before
+    # treating it as SG.
+    if has(t, "အပေါ်ဆုံးက", "အပေါ်ဆုံး") or t.strip() == "svr":
+        out.add("deictic_server")
     if has(t, "ခဏခဏလဲ", "လဲထိ", "ဘယ်နှစ်ခါလဲ", "လဲရတာလား"):
         out.add("key_longevity")
     # "ဘာ VPN" asks what the VPN IS — not what it costs (v1.2, user
@@ -1323,13 +1508,27 @@ def classify(text, has_photo=False):
     # 04:36: the checking gate swallowed this with the checking
     # line). A real question, never a checking line.
     if has(t, "ဘယ်လိုသုံး", "သုံးနည်း", "ဘယ်လိုချိတ်",
-           "ဘယ်လိုစသုံး"):
+           "ဘယ်လိုစသုံး",
+           # (v1.2.17) "ဘယ်လိုလုပ်ရမလဲ" (and its double-့ typo
+           # "ဘယ်လိုလုပ့်ရမလဲ" — substring covers both)
+           "ဘယ်လိုလုပ်"):
         out.add("how_to_use")
+    # (v1.2.17) How to BUY: "အက် bot နဲ့ ဘယ်လို ဝယ်ရောင်း
+    # လုပ်လို့ရလဲ" — explain the steps, not just bot identity.
+    if has(t, "ဘယ်လိုဝယ်", "ဘယ်လို ဝယ်ရ", "ဝယ်နည်းလေး",
+           "ဝယ်နည်းပြော"):
+        out.add("how_to_buy")
     # Which APP to use (v1.2.3, Kk Kk 2026-12-02: "ဘယ် app နဲ့
     # သုံးရမလဲ" got the unknown fallback). Different from
     # how_to_use ("ဘယ်လိုသုံး" = how) — this asks WHICH app.
     if has(t, "ဘယ် app", "app ဘယ်ဟာ", "app ဘာသုံး", "what app",
-           "which app"):
+           "which app",
+           # (v1.2.17) "ဘယ် vpn app ကို သုံးရမလဲ" / "V2box happ
+           # တို့ ရလား" — which app to USE with our key (distinct
+           # from other_vpn, which asks to BUY another brand).
+           "ဘယ် vpn app", "vpn app ဘယ်ဟာ", "v2box", "v2ray",
+           "happ", "nekobox", "shadowrocket", "အခြား app",
+           "အခြား vpn app"):
         out.add("app_ask")
     # "GB လိုလား" — do I need GB / what is GB (v1.2, user 2026-12-03
     # 04:36). NOT gb_check (that one asks how much GB is LEFT).
@@ -1343,6 +1542,90 @@ def classify(text, has_photo=False):
     # and are NOT unavailable.
     if detect_unavailable_server(t):
         out.add("server_unavailable")
+    # ---- v1.2.17 new intents (Dec 5–11 teaching) ----------------
+    # VLESS buyer: "Vless ပဲဝယ်နေကျလေ" — the bot must NEVER
+    # auto-issue an Outline key to a VLESS buyer; admin issues
+    # VLESS himself (decide escalates).
+    if has(t, "vless"):
+        out.add("vless_ask")
+    # Other VPN brands: "Express VPN အကောင့် ဝယ်လို့ရလား" must
+    # not start an Outline buy. Outline only.
+    if has(t, "express", "exprss", "total vpn", "nord", "surfshark",
+           "proton", "turbo vpn", "တခြား vpn", "အခြား vpn",
+           "တခြား ဘယ်vpn", "အခြား ဘယ်vpn"):
+        out.add("other_vpn")
+    # Refund: "မရရင်လည်းငွေပြန်အမ်းပေးလိုက်တော့မယ်" — admin
+    # handles refunds; never troubleshooting.
+    if has(t, "ငွေပြန်အမ်း", "ငွေပြန်ပေး", "ငွေပြန်", "refund",
+           "အမ်းပေး"):
+        out.add("refund")
+    # Admin handoff: "Admin နဲ့ ပြောချင်ပါတယ်" — a human, please.
+    if has(t, "admin နဲ့ ပြော", "အက်မင် နဲ့ ပြော", "admin ပြော",
+           "လူနဲ့ ပြော", "အက်မင်နဲ့ ပြော", "adminနဲ့ပြော"):
+        out.add("admin_handoff")
+    # Copy failure: "Copy ယူလို့မရဘူး" — long-press/copy help,
+    # never connect-troubleshooting.
+    if has(t, "copy ယူလို့မရ", "copy မရ", "copy ယူမရ",
+           "copy ကူးမရ", "ကူးလို့မရ"):
+        out.add("copy_fail")
+    # Download link: "outline pc download linkလေးရမလား" /
+    # "Shadowsocksဒေါင်းရမလား" — where to get the app.
+    if has(t, "download link", "download လင့်", "ဒေါင်းလုပ်",
+           "download", "pc download", "desktop link",
+           "ဒေါင်းရမလား", "ဒေါင်းရမလဲ", "ဒေါင်းရမလာ"):
+        out.add("download_link")
+    # Resend my key: "Key လေး ပို့ပေးပါဗျ" / "လင့်ပို့ပေးပါဦး" —
+    # re-send the bought key. Checked BEFORE paid_claim ("ပို့ထား"
+    # misfire) and before buy in decide().
+    if has(t, "ကီးပို", "ကီးပို့ပေး", "key ပို့ပေး", "ကီးလေး ပို့ပေး",
+           "key လေး ပို့ပေး", "ပြန်ပို့ထား", "ပြန်ပို့ပေး",
+           "ကီးပြန်ပို့", "key ပြန်ပို့", "လင့်က", "လင့်လေး",
+           "အမြန်လေးပို့ပေး", "အမြန်ပို့ပေး",
+           "လင့်ပို့", "လင့်ပို့ပေး", "key လေးပို့", "ကီးလေးပို့",
+           "ကီးလေးပို့ပေး"):
+        out.add("resend_key")
+    # Send-the-key ask: "keyပို့ပေးပါဦး" / "TH key ပို့ပေးဖို့
+    # ပြောတာပါ" (key-anchored; bare "ပို့ပေးပါဦး" stays
+    # ambiguous with trial).
+    if has(t, "keyပို့ပေး", "ကီးပို့ပေး", "ကီး ပို့ပေး",
+           "key ပို့ပေးဖို့", "ကီးပို့ပေးဖို့", "keyပို့ပေးဖို့"):
+        out.add("send_key_ask")
+    # Multi-key order: "Key 2 ခုလေ" / "SG key ၂ခု" — ask for
+    # the names + plan. Key-anchored only.
+    if has(t, "2key", "2 key", "key 2 ခု", "ကီး 2 ခု", "ကီး ၂ ခု",
+           "key ၂ ခု", "key ၂ခု", "key၂ခု", "ကီး၂ခု", "key2ခု",
+           "ကီး2ခု", "key 2ခု", "ကီး 2ခု"):
+        out.add("multi_key")
+    # Delegation: "အဆင်ပြေတဲ့နာမည်နဲ့ရပါတယ်" / "ဘယ်ဟာဖြစ်ဖြစ်
+    # ပို့ခဲ့ပါ" — you choose. Handler defaults SG / display name.
+    if has(t, "အဆင်ပြေတဲ့နာမည်", "အဆင်ပြေတာပေး", "ဘယ်ဟာဖြစ်ဖြစ်",
+           "ဘယ်နာမည်ဖြစ်ဖြစ်", "အဆင်ပြေတာပို့"):
+        out.add("any_ok")
+    # Service / guarantee: "၃ လ အတွင်း key အဆင်မပြေရင် ဘယ်လို
+    # service ရှိလဲ" / "အာမခံ ရှိလား" — free check + free swap.
+    if has(t, "service", "အာမခံ", "service ရှိလဲ"):
+        out.add("service_ask")
+    # Free-month ask: "2လ ၁လ free မရဘူးလား" — no free month;
+    # never trial keys for this.
+    if has(t, "လ free", "လစာ free", "free မရ", "free ရလား"):
+        out.add("free_month_ask")
+    # Account access: "အဲ့ key ဝယ်တဲ့ acc က ဝင်မရတော့လို့" —
+    # cannot log into the buying account; verify ownership first,
+    # never promise a swap unverified.
+    if has(t, "acc က ဝင်မရ", "အကောင့်ဝင်မရ", "account ဝင်မရ",
+           "acc ဝင်မရ", "အကောင့် ဝင်မရ"):
+        out.add("account_ask")
+    # Slip-note apology: "sry bro ဆုံးအောင်မဖတ်မိဘဲ outline
+    # ရေးမိသွား" — reassure, owner still verifies the slip.
+    if has(t, "ရေးမိသွား", "မဖတ်မိဘဲ"):
+        out.add("slip_note_apology")
+    # Try-then-report: "သုံးကြည့်ပြီးပြန်ပြောလို့ရမလား"
+    if has(t, "ပြန်ပြောလို့ရမလား", "သုံးကြည့်ပြီး ပြန်ပြော",
+           "သုံးကြည့်ပြီး ပြန်ပြော"):
+        out.add("try_report")
+    # Retest question: "Test ပြန်စမ်းပေးရမှာလား"
+    if has(t, "ပြန်စမ်းပေးရမှာလား", "test ပြန်စမ်း"):
+        out.add("retest_ask")
     if has(t, "ဝယ်မယ်", "ဝယ်ချင်တယ်", "ဝယ်ချင်လို့", "ထပ်ဝယ်", "ယူမယ်",
            "ယူပါမယ်", "ယူပါ", "လိုချင်တယ်", "buy", "ဝယ်လို့ရ", "ဝယ်မို့",
            "ဝယ်မလို့", "သက်တမ်းကုန်", "ကုန်တော့", "ကုန်တာ",
@@ -1359,8 +1642,35 @@ def classify(text, has_photo=False):
            # (v1.2.16) Dec 4 @KHP25: "ယူချင်တယ်" (want to take)
            # and "ယူလို့ရ" (can I take it — Htet Lin Aung
            # "အခု ယူလို့ရလား") are the same buy ask.
-           "ယူချင်တယ်", "ယူလို့ရ"):
+           "ယူချင်တယ်", "ယူလို့ရ",
+           # (v1.2.17) Dec 5–11 teaching: want-forms, digit-၀
+           # typos ("ကီး၀ယ်မယ်" — ၀ is a digit, not ဝ), short
+           # vowels, spaced forms, future forms.
+           "လိုချင်လို့", "လိုချင်ပါတယ်", "လိုချင်ပါ",
+           "ထက်ဝယ်", "ထက်ဝယ်ချင်",
+           "၀ယ်မယ်", "၀ယ်ချင်လို့", "၀ယ်ချင်တယ်", "၀ယ်မု့",
+           "၀ယ်မို့", "ထပ်၀ယ်", "ထပ်ယူ", "ကုန်သွားတာ",
+           "ဝယ်ချင်လို", "ဝယ်ချငိ", "ဝယ်သုံးမှာ", "ဝယ်သုံးမယ်",
+           "ဝယ်ချင်တာ", "ထပ်ရချင်",
+           "ဝယ် မယ်", "ယူ မယ်", "ရောင်းပေးပါဦး"):
         out.add("buy")
+    # (v1.2.17) Expiry words alone no longer imply buy when the
+    # customer is ASKING ("သက်တမ်းကုန်တာလား စစ်ကြည့်သေးလား" /
+    # "သက်တမ်းကုန်ပီလား") — the expiry/check reply answers.
+    # A plain "သက်တမ်းကုန်တော့မယ်" (about to expire, renewing)
+    # still starts the buy flow.
+    if has(t, "သက်တမ်းကုန်", "ကုန်တော့", "ကုန်တာ") and not has(
+            t, "စစ်", "လား", "ကုန်ပီ", "ကုန်ပြီ", "ကုန်ခါနီး"):
+        out.add("buy")
+    elif "expiry_ask" in out or "check_ask" in out:
+        # The expiry-word buy trigger inside the main list above
+        # ("သက်တမ်းကုန်" / "ကုန်တာ") must not turn a check
+        # question into a sale.
+        if not has(t, "ဝယ်မယ်", "ဝယ်ချင်", "ယူမယ်", "ထပ်ဝယ်",
+                   "လိုချင်", "buy", "ဝယ်လို့ရ", "ဝယ်မို့",
+                   "ဝယ်မလို့", "ယူပါမယ်", "ယူပါ", "ထက်ဝယ်",
+                   "၀ယ်မယ်", "ထပ်၀ယ်", "ထပ်ယူ"):
+            out.discard("buy")
     # (v1.2.16) Dec 4 @KHP25: "Key. လုပ်ပေးပါဦး" (Naing Htay Lin
     # 13:00 — "please make the key") and "ကီး ထုတ်ပေး" got the
     # unknown fallback — "လုပ်ပေး"/"ထုတ်ပေး" is how buyers ask for
@@ -1371,20 +1681,46 @@ def classify(text, has_photo=False):
     if "အစမ်း" not in t and has(t, "ကီးလုပ်ပေး", "ကီး လုပ်ပေး",
                                  "key လုပ်ပေး", "ကီးထုတ်ပေး",
                                  "ကီး ထုတ်ပေး", "key ထုတ်ပေး",
-                                 "လုပ်ပေးပါဦး"):
+                                 "လုပ်ပေးပါဦး",
+                                 # (v1.2.17) Short-vowel "ကီထုတ်ပေးဦး"
+                                 "ကီထုတ်ပေး", "ကီလုပ်ပေး"):
         out.add("buy")
-    if has(t, "ဈေး", "စျေး", "price", "ဘယ်လောက်"):
+    # (v1.2.17) "Key ဝယ်ထားတာလေး လုပ်ပေးပါဦး" — already paid,
+    # awaiting the key: key_not_received, never a fresh buy.
+    if "ဝယ်ထားတာ" in t and has(t, "လုပ်ပေးပါဦး", "ထုတ်ပေး"):
+        out.discard("buy")
+        out.add("key_not_received")
+    if has(t, "ဈေး", "စျေး", "price", "ဘယ်လောက်",
+           # (v1.2.17) Typo "ဘယ်ေလာက်" and "တသောင်း" price
+           # confirmation ("3 လ တသောင်းလေးရသေးတယ်မလား").
+           "ဘယ်ေလာက်", "တသောင်း", "တစ်သောင်း"):
         out.add("price")
     # "How long?" — checked BEFORE price in decide(), because
     # "ဘယ်လောက်ကြာမလဲ" contains "ဘယ်လောက်" and must never return
     # the price list mid-flow (live-test bug 2026-12-03).
     if has(t, "ဘယ်လောက်ကြာ", "ကြာလိုက်တာ", "ကြာတယ်", "ဘယ်တော့ရ",
-           "ကြာနေတယ်", "ကြာနေပြီ", "ဘယ်လောက်စောင့်"):
+           "ကြာနေတယ်", "ကြာနေပြီ", "ဘယ်လောက်စောင့်",
+           # (v1.2.17) Typo'd how-long + reply nudges
+           # ("ပြန်ပြောပေးအုန်း" — the how_long apology fits).
+           "ဘယ်ေလာက်ကြာ", "ပြန်ပြောပေး", "ပြန်ဖြေပေး"):
         out.add("how_long")
-    if has(t, "လွှဲပြီးပြီ", "ပို့ပြီးပြီ", "ပေးပြီးပြီ", "paid",
-           "လွှဲပြီး", "လွဲထားတယ်", "လွှဲထားပါ", "လွှဲလိုက်ပြီ",
-           "ပို့ထား", "လွှဲထား", "လွဲထား", "လွှဲပြီးပါ", "ပို့ပြီးပါ",
-           "ပေးပြီးပါ"):
+    # (v1.2.17) Delegation forms ("ပေးချင်လို့" / "အဆင်ပြေ
+    # မယ်ထင်တာ") suppress paid_claim: "ပို့ထားပေးပါ" there is
+    # "send one for them", not "I already paid".
+    if not has(t, "ပေးချင်လို့", "အဆင်ပြေမယ်ထင်တာ") and has(
+            t, "လွှဲပြီးပြီ", "ပို့ပြီးပြီ", "ပေးပြီးပြီ", "paid",
+            "လွှဲပြီး", "လွဲထားတယ်", "လွှဲထားပါ", "လွှဲလိုက်ပြီ",
+            "ပို့ထား", "လွှဲထား", "လွဲထား", "လွှဲပြီးပါ", "ပို့ပြီးပါ",
+            "ပေးပြီးပါ",
+            # (v1.2.17) လွဲ-spellings, ပါ-infix, double-း typo,
+            # already-bought forms.
+            "လွဲလိုက်", "လွဲပြီး", "လွဲလိုက်ပါပြီ", "လွှဲလိုက်ပါပြီ",
+            "လွဲလိုက်ပါ", "လွှဲလိုက်ပါ", "လွှဲပြီးပါပြီ",
+            "လွဲပြီးပါပြီ", "လွဲပိသား", "လွဲပြီးသား", "လွှဲပြီးသား",
+            "လွဲပိပြီ", "လွှဲပိသား", "လွဲးထား", "လွှဲးထား",
+            "လွဲပေးလိုက်ပီ", "လွှဲပေးလိုက်ပီ", "လွဲလိုက်ပီ",
+            "လွှဲလိုက်ပီ", "ဝယ်ထားတာ", "ဝယ်ထားတယ်",
+            "ဝယ်ထားပါ"):
         out.add("paid_claim")
     if has(t, "လွှဲမယ်", "ပေးမယ်", "မနက်ဖြန်", "ညနေ", "pay tomorrow",
            "will pay"):
@@ -1434,7 +1770,11 @@ def classify(text, has_photo=False):
         out.add("late_pay")
     if has(t, "နောက်ကျ", "နောက်ကျတယ်", "စိတ်ပျက်", "မပြန်ဘူး",
            "မဖတ်ဘူး", "မဖြေဘူး", "စောင့်နေရ", "လီး", "လိုးမ",
-           "အဆင်မပြေ"):
+           "အဆင်မပြေ",
+           # (v1.2.17) "မေးတာတခြား ဖြေတာ တခြား" / "စိတ်ဆင်းရဲ" /
+           # "စာလေးတေကိုသေချာဖတ်ပီး reply ပြန်စေချင်တာ"
+           "မေးတာတခြား", "ဖြေတာတခြား", "စိတ်ဆင်းရဲ",
+           "သေချာဖတ်"):
         out.add("complaint")
     # "It works now" — a customer confirming the key connects. Must
     # NOT match "အဆင်မပြေ" (guarded by the မပြေ check).
@@ -1446,7 +1786,15 @@ def classify(text, has_photo=False):
     if "မပြေ" not in t and has(t, "အဆင်ပြေတယ်", "အဆင်ပြေသွားပြီ",
                                 "သုံးလို့ရတယ်", "ရသွားပြီ", "ချိတ်ရပြီ",
                                 "ချိတ်သွားပြီ", "သုံးရပြီ",
-                                "ရပီ", "ရပြီ", "ရပါပြီ", "မှားချိတ်"):
+                                "ရပီ", "ရပြီ", "ရပါပြီ", "မှားချိတ်",
+                                # (v1.2.17) Dec 5–11 works-ok forms
+                                "အဆင်ပြေပါတယ်", "အဆင်ပြေပါပြီ",
+                                "ရသွားပါပီ", "ရသွားပါပြီ",
+                                "ချိတ်လို့ရတယ်", "ချိတ်ရတယ်",
+                                "သုံးလို့ရပါတယ်", "ပြန်ရတယ်",
+                                "ပြန်ရသွားတယ်", "ချိတ်တယ်",
+                                "ပြန်ရသွားပီ", "ရသွားပီ",
+                                "နဲ့ဆိုရတယ်"):
         out.add("works_ok")
     # One key on two phones? (real question from Soe Tint 2026-11-22)
     # (v1.2.16) Dec 4 @KHP25: Naing Htay Lin asked for "2Device"
@@ -1459,7 +1807,21 @@ def classify(text, has_photo=False):
            "ဖုန်း နှစ်လုံး", "ဖုန်းဘယ်နှစ်လုံး", "ဖုန်း ဘယ်နှစ်လုံး",
            "2 device", "2device", "device 2", "device ၂", "၂ device",
            "device နှစ်",
-           "၂ ယောက်", "2 ယောက်", "နှစ်ယောက်"):
+           "၂ ယောက်", "2 ယောက်", "နှစ်ယောက်",
+           # (v1.2.17) Device-count questions: "Device ဘယ်နှစ်ခု
+           # သုံးလို့ရလဲ", "Devices 3ခုထိသုံးရလား", "Device
+           # 10လုံးသုံးလို့ရတယ်ဆို", "ဖုန်း ၃ လုံး" (the real limit).
+           "device ဘယ်နှစ်", "device ဘယ်နှစ်ခု",
+           "device ဘယ်နှစ်လုံး", "devices ဘယ်နှလုံး",
+           "device ဘယ်နှလုံး", "devices ဘယ်နှစ်လုံး",
+           "ဘယ်နှစ်ခု သုံးလို့ရ", "ဘယ်နှစ်လုံး သုံးလို့ရ",
+           "ဖုန်း ၃ လုံး", "ဖုန်း 3 လုံး", "ဖုန်းသုံးလုံး",
+           "ခုထိ သုံးရလား", "ခုထိသုံးရလား", "လုံးထိ",
+           "လုံးစာ"):
+        out.add("multi_device")
+    # (v1.2.17) device+လုံး+သုံး rule: "device 10 လုံးလောက်
+    # သုံးချင်တာ" — a device-count wish, never works_ok.
+    if "device" in t and "လုံး" in t and "သုံး" in t:
         out.add("multi_device")
     # Mytel Pay (v1.2.15, live 2026-12-03 05:49: "mytel ရလား" got
     # the unknown fallback once Gemini was removed — a payment
@@ -1468,7 +1830,11 @@ def classify(text, has_photo=False):
     # can say so plainly instead of just listing the numbers.
     # ("mytelpay" also fires payment_methods via "pay" — decide()
     # checks mytel_ask first.)
-    if has(t, "mytel"):
+    # (v1.2.17) Payment-only guard: "Mytel နဲ့ဘယ်ဟာအဆင်ပြေမလဲ"
+    # asks which server works best on the Mytel NETWORK — the
+    # Mytel Pay refusal must not answer it (server_choice does).
+    if has(t, "mytel") and has(t, "pay", "ပေး", "ငွေ", "လွှဲ",
+                                "ပို့", "mytelpay", "ရလား"):
         out.add("mytel_ask")
     # Payment methods (v1.2.10, live 2026-12-03 23:17: "ဘာနဲ့ငွေပို့ရမလဲ"
     # mid-buy-flow got the generic fallback — "ငွေပို့" matched NO rule
@@ -1507,7 +1873,10 @@ def classify(text, has_photo=False):
     # "မရောင်းသေးလား" are key-not-received questions, never this.
     if ("မရှိ" not in t and "မရောင်း" not in t
             and has(t, "ရှိသေးလား", "ရောင်းသေးလား",
-                    "ရောင်းနေသေးလား")):
+                    "ရောင်းနေသေးလား",
+                    # (v1.2.17) "မရတော့တာလား" — is it no longer
+                    # available (was a not_working misfire).
+                    "မရတော့တာလား", "မရတော့လား")):
         out.add("availability")
     if has(t, "နေကောင်း"):
         out.add("how_are_you")
@@ -1516,7 +1885,12 @@ def classify(text, has_photo=False):
            # (v1.2.15) "What are you saying?" (H Mk 2026-12-03 17:00:
            # "ဘာတွေပြောနေတာလဲ" got the unknown fallback — the
            # confused apology fits it, not the buy menu).
-           "ဘာတွေပြော", "ဘာပြောနေ"):
+           "ဘာတွေပြော", "ဘာပြောနေ",
+           # (v1.2.17) "ဘာကိုလဲရှင့်" / "နားကို မလည်တော့ဘူး" /
+           # "သေချာလေးပြောပေးပါအုံး"
+           "ဘာကိုလဲ", "နားမလည်", "မလည်တော့ဘူး",
+           "ဘာပြန်ပြောရမှန်း", "သေချာပြောပေး",
+           "သေချာလေးပြောပေး", "ရှင်းပြပေး"):
         out.add("confused")
     # "I already told you" (v1.2.3, Koko Aung 2026-12-01 23:08:
     # "ပြောထားတယ်လေ" got the unknown fallback, which asked about
@@ -1529,7 +1903,9 @@ def classify(text, has_photo=False):
     if has(t, "ပြောထားတယ်", "ပြောပြီးသား", "ပြောထားပါ", "ပြောပြီးပြီ",
            "ပြန်ဖြေနေ", "ထပ်ဖြေ"):
         out.add("already_told")
-    if has(t, "မင်္ဂလာပါ", "hello", "hi", "ဟိုင်း"):
+    if has(t, "မင်္ဂလာပါ", "hello", "hi", "ဟိုင်း",
+           # (v1.2.17) Bare "မင်္ဂလာ" and typo "မဂ်လာ"
+           "မင်္ဂလာ", "မဂ်လာ"):
         out.add("greeting")
     # Acknowledgment (v1.2.4, user 2026-12-03 18:35, live test:
     # "thank you." got the unknown fallback — "thank you" was not
@@ -1545,17 +1921,60 @@ def classify(text, has_photo=False):
                  # generic fallback — it was not in the list, so it
                  # went to the AI layer and the AI call failed. A bare
                  # acknowledgment is a rule, never an AI call.)
-                 "အေး", "အေးပါ")
+                 "အေး", "အေးပါ",
+                 # (v1.2.17) Dec 5–11 ack forms: thanks variants,
+                 # typo "ကျေဇူး", "ရတယ်ရှင့်" delegation-ack.
+                 "ကျေးဇူးတင်ပါတယ်", "ကျေးဇူးတင်ပါတယ်ဗျ",
+                 "ကျေးဇူးတင်ပါတယ်ရှင့်", "ကျေးဇူးပါဗျ",
+                 "ကျေးဇူးပါရှင့်", "ကျေဇူး", "ကျေဇူးပါ",
+                 "ဟုဆရာ", "ဟုကဲ့ပါ", "ဟုကဲ့ပါဗျ", "ဟုတ်ဗျ",
+                 "ဟုတ်ကဲ့ပါဗျာ့", "ဟုတ်ကဲ့ပါအစ်ကို",
+                 "ရတယ်", "ရတယ်ရှင့်", "ရပါတယ်ရှင့်", "ရတယ်ဗျ",
+                 "ကျေဇူးအထူးပါဗျာ့", "ကျေးဇူးအထူးပါ")
     # Canonicalize BOTH sides (v1.2.10): the input is already norm()ed
     # (virama -> asat) but the literals were compared raw — so the
     # virama literal "ဟုတ္ကဲ့" above could NEVER match, and a
     # virama-typed "အေး" would miss too. has() canonicalizes its
     # literals the same way; this list now does too.
     ack_set = {_canon(w) for w in ack_words}
-    lines = [ln.strip().lower().strip(".,!?…။၊")
-             for ln in norm(text).split("\n") if ln.strip()]
+
+    def _ack_line(ln):
+        # (v1.2.17) Strip what real acks carry around the ack
+        # word: a leading "ဟုတ် "/"ဟုတ်ကဲ့ "/"ဟု ", trailing
+        # "ဗျ"/"ရှင့်"/"နော်"/"အစ်ကို"/"အစ်မ", trailing emoji,
+        # and a "သုံးကြည့်လိုက်မယ်နော်" tail ("ကျေးဇူးပါရှင့်
+        # သုံးကြည့်လိုက်မယ်နော်"). Whole-line matching stays —
+        # only the wrappers come off.
+        s = ln.strip().lower().strip(".,!?…။၊")
+        for tail in ("သုံးကြည့်လိုက်မယ်နော်", "သုံးကြည့်လိုက်မယ်နော်",
+                     "သုံးကြည့်မယ်နော်", "သုံးကြည့်လိုက်မယ်"):
+            if s.endswith(_canon(tail)):
+                s = s[:-len(_canon(tail))].strip()
+        s = re.sub(r"[\U0001F300-\U0001FAFF☀-➿️\s]+$",
+                   "", s)
+        for pre in ("ဟုတ်ကဲ့ ", "ဟုတ် ", "ဟု "):
+            if s.startswith(_canon(pre)):
+                s = s[len(_canon(pre)):].strip()
+                break
+        for suf in ("အစ်ကို", "အစ်မ", "ရှင့်", "ဗျ", "နော်"):
+            if s.endswith(_canon(suf)) and len(s) > len(_canon(suf)):
+                s = s[:-len(_canon(suf))].strip()
+                break
+        return s.strip(".,!?…။၊ ")
+
+    lines = [_ack_line(ln) for ln in norm(text).split("\n")
+             if ln.strip()]
     if lines and all(_canon(ln) in ack_set for ln in lines):
         out.add("ack")
+    # (v1.2.17) Mixed-message guards: a complaint/not-working
+    # message must never get the glad-it-works reply, and a trial
+    # MENTION inside one is not a trial request.
+    if "not_working" in out:
+        out.discard("works_ok")
+    if ("not_working" in out or "complaint" in out) and not has(
+            t, "အစမ်းကီးပေး", "အစမ်းကီးပို့", "trial ပေး",
+            "အစမ်းပေး", "အစမ်းကီးယူ"):
+        out.discard("trial")
     return out or {"unknown"}
 
 
@@ -1929,11 +2348,146 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                 ["ကျွန်တော်က KHP အရောင်းဘက်က ကူညီပေးနေတဲ့ အကူလေးပါဗျ 😊 "
                  "ကီးလေး အဆင်ပြေအောင် ကူညီပေးနေပါတယ်နော် — "
                  "ဘာကူညီပေးရမလဲနော်။"], None)
+    if "how_to_buy" in intents:
+        # (v1.2.17) "bot နဲ့ ဘယ်လို ဝယ်ရောင်းလုပ်လို့ရလဲ" —
+        # explain HOW to buy, not just bot identity.
+        return ("reply_only",
+                [f"{head}၊ လွယ်ပါတယ်ဗျ 😊\n\n"
+                 f"၁။ ဘယ်ဆာဗာ (SG / JP / TH) နဲ့ ဘယ်နှစ်လ ယူမလဲ "
+                 f"ပြောပေးပါ\n"
+                 f"၂။ KPay / Wave နဲ့ ငွေလွှဲပေးပါ\n"
+                 f"၃။ slip လေး ပို့ပေးပါ — စစ်ပြီးတာနဲ့ ကီးလေး "
+                 f"ချက်ချင်း ပို့ပေးပါ့မယ်ဗျ 🙏\n\n"
+                 f"{price_short()}\n\n"
+                 f"ဘယ်ဆာဗာ ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။"],
+                None)
     if "ai_question" in intents:
         return ("reply_only",
                 ["😄 မှန်ပါတယ်ဗျ — ကျွန်တော်က KHP အရောင်းဘက်က ကူညီပေးနေတဲ့ "
                  "အကူလေးပါဗျ။ ကီးလေး အဆင်ပြေအောင် အကောင်းဆုံး ကူညီပေးနေပါတယ်နော် "
                  "— ဘာကူညီပေးရမလဲနော် 😊"], None)
+    # ---- v1.2.17 new-intent replies (Dec 5–11 teaching) --------
+    if "vless_ask" in intents:
+        # VLESS is issued by the admin himself — never auto-issue
+        # an Outline key to a VLESS buyer. Escalate (handler logs
+        # + alerts the owner on this action).
+        return ("escalate_reply",
+                [f"{head}၊ VLESS ကီးလေး ရပါတယ်ဗျ 😊 VLESS ကိုတော့ "
+                 f"admin ကိုယ်တိုင် ထုတ်ပေးပါတယ်ဗျ — ဘယ်ဆာဗာ "
+                 f"(SG / JP / TH) နဲ့ ဘယ်နှစ်လ ယူမလဲ ပြောပေးပါနော်၊ "
+                 f"admin ကို ပြောပေးထားပါ့မယ်ဗျ 🙏"],
+                None)
+    if "other_vpn" in intents:
+        return ("reply_only",
+                [f"{head}၊ ကျွန်တော်တို့က Outline VPN ကီးလေးတွေပဲ "
+                 f"ရောင်းပါတယ်ဗျ 😊 Outline က လိုင်းတည်ငြိမ်ပြီး "
+                 f"သုံးရလွယ်ပါတယ်နော် — အစမ်းကီးလေးနဲ့ အရင် "
+                 f"စမ်းကြည့်လို့ရပါတယ်ဗျ၊ အဆင်ပြေမှ ဝယ်ပါနော် 🙏"],
+                None)
+    if "refund" in intents:
+        return ("escalate_reply",
+                [f"{head}၊ တောင်းပန်ပါတယ်ဗျ 🙏 ငွေပြန်အမ်းတဲ့ကိစ္စကို "
+                 f"admin ကိုယ်တိုင် ကြည့်ပေးပါမယ်ဗျ — ခဏလေး "
+                 f"စောင့်ပေးပါနော်၊ admin ကို ပြောပေးထားပါ့မယ်ဗျ။"],
+                None)
+    if "admin_handoff" in intents:
+        return ("escalate_reply",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 admin ကိုယ်တိုင် ပြန်ဖြေပေးပါ့"
+                 f"မယ်ဗျ — ခဏလေး စောင့်ပေးပါနော် 🙏"],
+                None)
+    if "service_ask" in intents and "buy" not in intents:
+        return ("reply_only",
+                [f"{head}၊ ရှိပါတယ်ဗျ 😊 သက်တမ်းအတွင်း ကီးလေး "
+                 f"အဆင်မပြေတာ ရှိရင် ပြောပေးနော် — စစ်ပေးပြီး "
+                 f"အလကား လဲပေးပါ့မယ်ဗျ။ Page က တာဝန်ယူပါတယ်နော် 🙏"],
+                None)
+    if "free_month_ask" in intents:
+        return ("reply_only",
+                [f"{head}၊ free လ မရှိပါဘူးဗျ 😊\n\n{price_short()}\n\n"
+                 f"ဘယ်ဆာဗာ ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။"],
+                None)
+    if "account_ask" in intents:
+        # Ownership verification first — never promise a swap.
+        return ("reply_only",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 🙏 ဝယ်ထားတဲ့ ကီးလေးရဲ့ link "
+                 f"ဒါမှမဟုတ် screenshot လေး ပို့ပေးပါဗျ — စစ်ကြည့်ပြီး "
+                 f"အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်နော်။"],
+                None)
+    if "expiry_ask" in intents and "buy" not in intents:
+        return ("reply_only",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 ကီးလေးရဲ့ link ဒါမှမဟုတ် "
+                 f"နာမည်လေး ပို့ပေးပါဗျ — သက်တမ်း ကျန်/မကျန် "
+                 f"စစ်ပေးပါ့မယ်နော် 🙏"],
+                None)
+    if "key_confirm" in intents:
+        return ("reply_only",
+                [f"{head}၊ ဟုတ်ပါတယ်ဗျ 😊 အပေါ်က ကီးလေးတွေက "
+                 f"အစ်ကို့ဟာတွေပါဗျ — ဘယ်ကီးလေးက အဆင်မပြေ"
+                 f"ဖြစ်နေတာလဲနော်။"],
+                None)
+    if "slip_note_apology" in intents:
+        # Reassure without promising acceptance — the owner still
+        # verifies amount/date/recipient/txn.
+        return ("reply_only",
+                [f"{head}၊ ရပါတယ်ဗျ 😊 စိတ်မပူပါနဲ့နော် — slip လေး "
+                 f"စစ်ပေးမယ်နော် 🙏"],
+                None)
+    if "try_report" in intents:
+        return ("reply_only",
+                [f"{head}၊ ရပါတယ်ဗျ — သုံးကြည့်ပြီး ပြန်ပြောပေးနော် 😊"],
+                None)
+    if "retest_ask" in intents:
+        return ("reply_only",
+                [f"{head}၊ မလိုပါဘူးဗျ — ကီးလေး ရပြီဆို သုံးလို့ရ"
+                 f"ပါပြီဗျ 😊 အဆင်မပြေတာ ရှိရင် ပြောပေးနော်။"],
+                None)
+    if "swap_consent" in intents:
+        return ("reply_only",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 အဆင်ပြေတဲ့ ဆာဗာလေးနဲ့ "
+                 f"လဲပေးပါ့မယ်ဗျ — ခဏလေး စောင့်ပေးပါနော် 🙏"],
+                None)
+    if "deictic_server" in intents:
+        return ("reply_only",
+                [f"{head}၊ အပေါ်ဆုံးက SG ပါဗျ 😊 SG ယူမယ်နော် — "
+                 f"ဘယ်နှစ်လ ယူမလဲနော်။"],
+                None)
+    if "server_choice" in intents:
+        return ("reply_only",
+                [f"{head}၊ SG က လိုင်းအကောင်းဆုံးနဲ့ အများစုသုံးတာဗျ "
+                 f"😊 JP နဲ့ TH လည်း ကောင်းပါတယ်နော် — ကိုယ့်လိုင်း"
+                 f"(SIM / WiFi) နဲ့ ကိုက်မကိုက် အစမ်းကီးလေးတွေနဲ့ "
+                 f"အရင် စမ်းကြည့်ပြီး ကြိုက်တာယူပါနော် 🙏\n\n"
+                 f"ဘယ်ဆာဗာ ယူမလဲနော် — SG လား၊ JP လား၊ TH လား။"],
+                None)
+    if "multi_key" in intents:
+        return ("reply_only",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 ကီး ၂ ခု ထုတ်ပေးပါ့မယ်ဗျ — "
+                 f"နာမည် ၂ ခုရယ်၊ ဘယ်ဆာဗာ ဘယ်နှစ်လ စီ ယူမလဲ "
+                 f"ပြောပေးပါဗျ 🙏"],
+                None)
+    if "download_link" in intents:
+        return ("reply_only",
+                [f"{head}၊ Outline VPN app လေး download လုပ်ပါဗျ 😊\n\n"
+                 f"ဖုန်း — Play Store / App Store မှာ Outline VPN လို့ "
+                 f"ရိုက်ရှာပါနော်။\n"
+                 f"PC — https://getoutline.org ကနေ ရပါတယ်ဗျ 🙏"],
+                None)
+    if "copy_fail" in intents:
+        return ("reply_only",
+                [f"{head}၊ ကီးလေးကို ဖိထားပြီး Copy ကို နှိပ်ကြည့်ပါ"
+                 f"ဗျ 😊 မရသေးရင် ပြောပေးနော် — စာသားအနေနဲ့ "
+                 f"ပြန်ပို့ပေးပါ့မယ်ဗျ 🙏"],
+                None)
+    if not has_slip and ("resend_key" in intents
+                         or "send_key_ask" in intents):
+        # Handler re-sends the latest bought key (recover_link);
+        # with no bought key it asks for the slip instead.
+        return ("resend_key", [], None)
+    if "any_ok" in intents:
+        return ("reply_only",
+                [f"{head}၊ ဟုတ်ကဲ့ဗျ 😊 အဆင်ပြေတာလေးနဲ့ "
+                 f"ထုတ်ပေးပါ့မယ်ဗျ — ဘယ်နှစ်လ ယူမလဲနော်။"],
+                None)
     if "unlimited" in intents:
         return ("reply_only",
                 ["ဟုတ်ကဲ့ဗျ 😊\n\n"
@@ -1942,6 +2496,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                  "သုံးလို့ရပါတယ်နော်။\n\n"
                  "ကီးတွေကို GB နဲ့ လူဦးရေ ကန့်ထားလို့ "
                  "လိုင်းက ဘယ်တော့မှ မကျဘဲ ကောင်းနေတာပါဗျ။"], None)
+    if "confused" in intents and "reseller" in intents:
+        # (v1.2.17) "ဘာပြန်ပြောရမှန်းကိုမသိတော့ဘူးရှင့်" also
+        # fires reseller ("ပြန်ရောင်း" substring) — she needs
+        # help, not reseller terms.
+        return ("reply_only",
+                ["တောင်းပန်ပါတယ်ဗျ 🙏 ရှင်းပြတာ မရှင်းဘူးဆိုရင် "
+                 "ခွင့်လွှတ်ပါဗျ — ဘာကူညီပေးရမလဲနော် 😊"], None)
     if "reseller" in intents:
         return ("reply_only",
                 ["ပြန်ရောင်းလို့ရပါတယ်ဗျ — လျှော့ဈေးတော့ မရှိဘူးနော်။ "
@@ -1967,10 +2528,13 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                 [f"{head}၊ Outline app ထဲမှာ ကီးလေးကို နှိပ်ကြည့်ရင် "
                  f"သုံးထားတဲ့ GB လေး မြင်ရပါတယ်ဗျ 😊"], None)
     if "multi_device" in intents:
+        # (v1.2.17) One key, up to 3 phones (user rule 2026-12-09)
+        # — the old reply taught a wrong 2-phone limit.
         return ("reply_only",
-                [f"{head}၊ ရပါတယ်ဗျ 😊 ကီးတစ်ခုကို ဖုန်း ၂ လုံးမှာပါ "
+                [f"{head}၊ ရပါတယ်ဗျ 😊 ကီးတစ်ခုကို ဖုန်း ၃ လုံးအထိ "
                  f"သုံးလို့ရပါတယ်နော် — ဒါပေမယ့် GB က တစ်ကီးတည်းက "
-                 f"မျှသုံးတာဖြစ်လို့ ၂ လုံး သုံးရင် GB မြန်မြန်ကုန်နိုင်ပါတယ်နော်။"],
+                 f"မျှသုံးတာဖြစ်လို့ များများသုံးရင် GB မြန်မြန်"
+                 f"ကုန်နိုင်ပါတယ်နော်။"],
                 None)
     if "works_ok" in intents:
         return ("reply_only",
@@ -2421,7 +2985,9 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                 [f"{head}၊ Outline VPN app လေးနဲ့ သုံးရပါတယ်ဗျ 😊\n\n"
                  f"Play Store / App Store မှာ Outline VPN လို့ "
                  f"ရိုက်ရှာပြီး download လုပ်ပါဗျ — ကီးလေး copy ကူးပြီး "
-                 f"app ထဲမှာ + နှိပ်ပြီး paste လုပ်ရုံပါပဲနော် 🙏"],
+                 f"app ထဲမှာ + နှိပ်ပြီး paste လုပ်ရုံပါပဲနော် 🙏\n\n"
+                 f"အဲ့ ss:// link လေးကိုပဲ V2Box / V2RayNG မှာလည်း "
+                 f"ဖွင့်သုံးလို့ရပါတယ်ဗျ။"],
                 None)
     if "gb_question" in intents:
         # "GB လိုလား" (user 2026-12-03 04:36). v1.2.8, live

@@ -347,7 +347,7 @@ class TestFlowDecide(unittest.TestCase):
         action, replies, _p = core.decide(
             cust, {"multi_device"}, None, None, None, {})
         self.assertEqual(action, "reply_only")
-        self.assertIn("ဖုန်း ၂ လုံး", replies[0])
+        self.assertIn("ဖုန်း ၃ လုံး", replies[0])  # v1.2.17: 3-phone rule
 
 
 class TestBareDigits111(unittest.TestCase):
@@ -2357,7 +2357,7 @@ class TestTeachingV1216(unittest.TestCase):
     def test_multi_device_reply_covers_sharing(self):
         action, replies, _p = self._decide({"multi_device"})
         self.assertEqual(action, "reply_only")
-        self.assertIn("ဖုန်း ၂ လုံး", replies[0])
+        self.assertIn("ဖုန်း ၃ လုံး", replies[0])  # v1.2.17: 3-phone rule
         self.assertIn("မျှသုံး", replies[0])
         self.assertNotIn("နားမလည်လို့", replies[0])
 
@@ -2478,3 +2478,265 @@ class TestTeachingV1216(unittest.TestCase):
         # honest answer, not a guessed intent.
         self.assertEqual(core.classify("မကုန်သေကြိုပိဝာ်ထား"),
                          {"unknown"})
+
+
+class TestTeachingV1217(unittest.TestCase):
+    """v1.2.17 — daily teaching Dec 5–11 (108 plan items,
+    watermark 2026-12-04 -> 2026-12-11): real @KHP25 phrases
+    that hit the unknown fallback or a wrong intent."""
+
+    def _decide(self, intents, ctx=None, months=None, server=None):
+        return core.decide({"name": "Test", "form": None}, intents,
+                           months, server, None, ctx or {})
+
+    def _action(self, text, ctx=None):
+        return self._decide(core.classify(text), ctx=ctx,
+                            months=core.detect_months(text),
+                            server=core.detect_server(text))
+
+    # ---- detect_server / detect_months parsing ------------------
+    def test_glued_server_forms(self):
+        self.assertEqual(core.detect_server("KeyကSg"), "SG")
+        self.assertEqual(core.detect_server("SG3လစာ"), "SG")
+        self.assertEqual(core.detect_server("SGနဲ့"), "SG")
+        self.assertEqual(core.detect_server("JPနဲ့ယူမယ်"), "JP")
+        self.assertEqual(core.detect_server("Key က - J P ထဲ က ပါ"),
+                         "JP")
+        self.assertIsNone(core.detect_server("MSG"))
+        self.assertIsNone(core.detect_server("THAI food"))
+
+    def test_server_country_names_and_flags(self):
+        self.assertEqual(core.detect_server("Japan တစ်လစာ အကို"),
+                         "JP")
+        self.assertEqual(core.detect_server("🇸🇬 server ပဲယူပါမယ်"),
+                         "SG")
+        self.assertEqual(core.detect_server_latest("SG မဟုတ်ဘူး JP"),
+                         "JP")
+
+    def test_glued_months_and_phantom_guard(self):
+        self.assertEqual(core.detect_months("SG1"), 1)
+        self.assertEqual(core.detect_months("SG 2 key"), 2)
+        self.assertEqual(core.detect_months("Jp 2စာဗျ"), 2)
+        # "သုံးလို့" is the verb "to use", never 3 months.
+        self.assertIsNone(core.detect_months("သုံးလို့ရပါတယ်"))
+        self.assertIsNone(core.detect_months("key 2 ခု"))
+        self.assertIsNone(core.detect_months("SG 3 ယောက်"))
+
+    def test_zwnj_stripped(self):
+        self.assertIn("complaint",
+                      core.classify("VPNသုံးရတာအဆင်‌မပြေတော့လို့ဗျ"))
+
+    # ---- new intents: escalations --------------------------------
+    def test_vless_never_outline_buy(self):
+        for t in ("Vless ပဲဝယ်နေကျလေ", "ကျွန်တော်ယူတာက vless keyပါbro"):
+            self.assertIn("vless_ask", core.classify(t), t)
+            action, replies, _p = self._action(t)
+            self.assertEqual(action, "escalate_reply", t)
+            self.assertIn("VLESS", replies[0])
+
+    def test_other_vpn_brands(self):
+        for t in ("Express VPN အကောင့် ဝယ်လို့ရလား", "Total VPN ရော",
+                  "Exprss နင့် outline ဘယ်ဟာကောင်းလဲ့ဗျ"):
+            self.assertIn("other_vpn", core.classify(t), t)
+            action, replies, _p = self._action(t)
+            self.assertEqual(action, "reply_only", t)
+            self.assertIn("Outline", replies[0])
+
+    def test_refund_escalates_not_troubleshooting(self):
+        t = "မရရင်လည်းငွေပြန်အမ်းပေးလိုက်တော့မယ်ရှင့်"
+        self.assertIn("refund", core.classify(t))
+        action, _r, _p = self._action(t)
+        self.assertEqual(action, "escalate_reply")
+
+    def test_admin_handoff(self):
+        action, _r, _p = self._action("Admin နဲ့ ပြောချင်ပါတယ်")
+        self.assertEqual(action, "escalate_reply")
+
+    # ---- new intents: reply_only ---------------------------------
+    def test_copy_fail_download_how_to_buy(self):
+        self.assertIn("copy_fail", core.classify("Copy ယူလို့မရဘူးဗျ"))
+        self.assertIn("download_link",
+                      core.classify("outline pc download linkလေးရမလား"))
+        self.assertIn("download_link",
+                      core.classify("Shadowsocksဒေါင်းရမလား"))
+        action, replies, _p = self._action(
+            "အက် bot နဲ့ ဘယ်လို ဝယ်ရောင်းလုပ်လို့ရလဲ ပြောပြဦးး")
+        self.assertEqual(action, "reply_only")
+        self.assertIn("slip", replies[0])
+
+    def test_resend_and_send_key_ask(self):
+        for t in ("Key လေး ပို့ပေးပါဗျ", "လင့်ပို့ပေးပါဦးရှင့်",
+                  "keyပို့ပေးပါဦး", "TH key ပို့ပေးဖို့ ပြောတာပါ"):
+            action, _r, _p = self._action(t)
+            self.assertEqual(action, "resend_key", t)
+
+    def test_multi_key_any_ok_service_free_month(self):
+        self.assertIn("multi_key", core.classify("SG key ၂ခု"))
+        self.assertIn("any_ok",
+                      core.classify("အဆင်ပြေတဲ့နာမည်နဲ့ရပါတယ်"))
+        action, replies, _p = self._action("အာမခံ ရှိလား")
+        self.assertIn("လဲပေး", replies[0])
+        action, replies, _p = self._action("2လ ၁လ free မရဘူးလား")
+        self.assertEqual(action, "reply_only")
+        self.assertIn("free လ မရှိပါဘူး", replies[0])
+        self.assertNotIn("trial", core.classify("2လ ၁လ free မရဘူးလား")
+                         - {"free_month_ask"})
+
+    def test_expiry_account_key_confirm(self):
+        for t in ("သက်တမ်းကုန်ခါနီးကြောင့်လား မသိ",
+                  "ဒီkeyသက်တမ်းကုန်ပီလားကျိပေးပါဦး",
+                  "ညီ Key က သက်တမ်းကုန်တာလား စစ်ကြည့်သေးလားအကို"):
+            self.assertIn("expiry_ask", core.classify(t), t)
+            self.assertNotIn("buy", core.classify(t), t)
+        self.assertIn("account_ask",
+                      core.classify("အဲ့ key ဝယ်တဲ့ acc က ဝင်မရတော့လို့ရှင့်"))
+        self.assertIn("key_confirm",
+                      core.classify("အပေါ်ကkeyတွေမဟုတ်ဘူးလား"))
+
+    def test_server_choice_deictic_swap_consent(self):
+        for t in ("ဆာဗာဘယ်လိုရွေးရမလဲ", "SG ပဲ အကောင်းဆုံးမလား",
+                  "ဘယ်ဟာပိုအစင်ပြေမယ်လို့ထင်လဲအကို",
+                  "Mytel နဲ့ဘယ်ဟာအဆင်ပြေမလဲ"):
+            self.assertIn("server_choice", core.classify(t), t)
+        self.assertNotIn("mytel_ask",
+                         core.classify("Mytel နဲ့ဘယ်ဟာအဆင်ပြေမလဲ"))
+        self.assertIn("mytel_ask", core.classify("mytel ရလား"))
+        self.assertIn("deictic_server", core.classify("အပေါ်ဆုံးက"))
+        self.assertIn("swap_consent",
+                      core.classify("ဟုတ် bro အဆင်ပြေသလိုလုပ်ပါဗျ"))
+        self.assertIn("swap_ask",
+                      core.classify("လဲ ပေးလို့ အဆင်ပြေရင် ဝယ်ဆို ထပ်ဝယ်ပါမယ်"))
+
+    def test_slip_note_try_report_retest(self):
+        self.assertIn("slip_note_apology", core.classify(
+            "sry bro ဆုံးအောင်မဖတ်မိဘဲ outlineရေးမိသွား"))
+        self.assertIn("try_report", core.classify(
+            "ဟုတ်သုံးကြည့်ပြီးပြန်ပြောလို့ရမလားအကို"))
+        self.assertIn("retest_ask",
+                      core.classify("Test ပြန်စမ်းပေးရမှာလား"))
+
+    # ---- guards ---------------------------------------------------
+    def test_refusal_question_guard(self):
+        got = core.classify("လက်ဆောင် key မပေးတော့ဘူးလား")
+        self.assertIn("gift", got)
+        self.assertNotIn("refusal", got)
+        self.assertIn("refusal", core.classify("မယူတော့ပါဘူး"))
+
+    def test_gift_before_trial(self):
+        t = "ဟုတ် အပါတ် free key လေးတစ်ချက်လောက်ပို့ပေးပါဦး"
+        action, replies, _p = self._action(t)
+        self.assertEqual(action, "reply_only")
+        self.assertIn("လက်ဆောင်", replies[0])
+
+    def test_works_ok_yields_to_not_working(self):
+        got = core.classify("ခုမ ချိတ်တယ် လိုင်ကထင်သလောက်လည်းမကောင်းဘူးကော")
+        self.assertIn("not_working", got)
+        self.assertNotIn("works_ok", got)
+        got = core.classify("အစမ်းkeyတွေသုံးလို့ရတယ် keyကချိတ်မရလို့")
+        self.assertNotIn("trial", got)
+        self.assertNotIn("works_ok", got)
+
+    def test_trial_free_vpn_guard(self):
+        self.assertNotIn("trial",
+                         core.classify("free vpn နဲ့သုံးလို့ရပါတယ်"))
+
+    def test_key_not_received_guards(self):
+        self.assertNotIn("key_not_received", core.classify(
+            "လ ကုန် ရင် စ ဝယ် မယ် နော် ခုက ၈ ရက် ဆိုတော့ "
+            "ဟီုမရောက် သည်မရောက် မှတ်ရခက်လို့"))
+        self.assertNotIn("key_not_received", core.classify(
+            "စမ်းရသေးဘူး device 10 လုံးလောက်သုံးချင်တာမလို့"))
+        self.assertIn("key_not_received",
+                      core.classify("အဝယ်ကီးဘယ်မှာလဲ"))
+        self.assertIn("key_not_received",
+                      core.classify("Key ဝယ်ထားတာလေး လုပ်ပေးပါဦး"))
+
+    def test_buy_for_other_delegation_not_paid_claim(self):
+        t = ("1 လ key အဆင်ပြေမယ်ထင်တာလေပို့ထားပေးပါအုံး "
+             "iOS users တစ်ဦးကိုပေးချင်လို့")
+        got = core.classify(t)
+        self.assertIn("buy_for_other", got)
+        self.assertNotIn("paid_claim", got)
+
+    def test_confused_before_reseller(self):
+        action, replies, _p = self._action(
+            "ဘာပြန်ပြောရမှန်းကိုမသိတော့ဘူးရှင့်")
+        self.assertEqual(action, "reply_only")
+        self.assertIn("တောင်းပန်", replies[0])
+
+    # ---- keyword extensions ---------------------------------------
+    def test_buy_forms(self):
+        for t in ("Key လိုချင်လို့ bro", "ကီး၀ယ်မယ်", "Key ၀ယ်မု့",
+                  "3လအကောင့်ဝယ်ချင်လို", "VPN ဝယ်ချငိလို့ဗျ",
+                  "အဆင်ပြေရင်ဝယ်သုံးမှာပါ", "အသစ်ဝယ်ချင်တာ",
+                  "ဝယ် မယ် ဗျား", "key ရောင်းပေးပါဦး",
+                  "ကီထုတ်ပေးဦးလေရှင့်", "Key ထပ်၀ယ်အုံးမယ်"):
+            self.assertIn("buy", core.classify(t), t)
+
+    def test_paid_claim_forms(self):
+        for t in ("လွဲပေးလိုက်ပီ", "လွဲလိုက်ပါပြီ", "လွှဲလိုက်ပါပြီ",
+                  "3လစာ ငွေလွဲးထားပါတယ်ဆရာ",
+                  "ကျနောိ ၃ လစာ ဝယ်ထားတာပါဗျ",
+                  "လွဲပိသားလေထက်လွဲရဖို့လာ"):
+            self.assertIn("paid_claim", core.classify(t), t)
+
+    def test_works_ok_forms(self):
+        for t in ("ခုkeyအဆင်ပြေပါတယ်ဗျ", "သုံးလို့ရပါတယ်",
+                  "ပြန်ရတယ်", "အခုတော့ ပြန်ရသွားပီ",
+                  "SG နဲ့ဆိုရတယ်ဗျ"):
+            self.assertIn("works_ok", core.classify(t), t)
+
+    def test_not_working_forms(self):
+        for t in ("ရဘူး", "ရဘုးဗျ စမ်းကြည့် pp",
+                  "ညီလေးပေးတဲ့ keyက လိုင်းမတတ်ပါဘူးဆို",
+                  "connected ပြနေပေမဲ့", "error ပေါ်နေတယ်",
+                  "wifiစက်ပိတ်ပြီးပြန်စမ်းထားတာ မတက်ဘူးဗျ"):
+            self.assertIn("not_working", core.classify(t), t)
+
+    def test_trial_forms(self):
+        for t in ("မစမ်းရသေးဘူ", "ဘယ်ဟာ စမ်းရမှာလဲ",
+                  "ထိုင်း key ခဏသုံးချင်လို့ပါ",
+                  "ဟုတ် key စမ်းပြီးလို့ ပို့တာလေ အကို"):
+            self.assertIn("trial", core.classify(t), t)
+
+    def test_misc_forms(self):
+        self.assertIn("price", core.classify(
+            "Key OUTLINE က တစ်လစာ ဘယ်ေလာက်လည်းဗျ"))
+        self.assertIn("price",
+                      core.classify("3 လ တသောင်းလေးရသေးတယ်မလား"))
+        self.assertIn("whoami", core.classify("ကျနော် ကိုမှတ်မိလားဆရာ"))
+        self.assertIn("whoami",
+                      core.classify("ရောင်းနေကျအကိုမဟုဘူးလား"))
+        self.assertIn("how_to_use", core.classify("ဘယ်လိုလုပ်ရမလဲ"))
+        self.assertIn("check_ask", core.classify("ကြည့်ပေးပါအုံးဗျ"))
+        self.assertIn("check_ask", core.classify("Key ခြေနေလေးအကို"))
+        self.assertIn("availability",
+                      core.classify("မရတော့တာလားbeo"))
+        self.assertIn("greeting", core.classify("မင်္ဂလာ"))
+        self.assertIn("complaint",
+                      core.classify("မေးတာတခြား ဖြေတာ တခြား"))
+        self.assertIn("blessing", core.classify("ရောင်းကောင်းပါစေ"))
+        self.assertIn("app_ask", core.classify("V2box happ တို့ ရလား"))
+        self.assertIn("gb_check", core.classify(
+            "gb ကုန်သွားတာလားဗျ စစ်ကြည့်ပေးပါဦး"))
+        self.assertIn("same_code_ask",
+                      core.classify("ဒါကိုပြောင်းသုံးရမှာလားဗေ"))
+        self.assertIn("how_long", core.classify("ပြန်ပြောပေးအုန်း"))
+
+    def test_multi_device_forms_and_reply(self):
+        for t in ("Device ဘယ်နှစ်ခုသုံးလို့ရလဲ",
+                  "Devices 3ခုထိသုံးရလား",
+                  "Device 10လုံးသုံးလို့ရတယ်ဆို brother",
+                  "နောက် devices ဘယ်နှလုံး သုံးလို့ရလဲ"):
+            self.assertIn("multi_device", core.classify(t), t)
+        _a, replies, _p = self._decide({"multi_device"})
+        self.assertIn("ဖုန်း ၃ လုံး", replies[0])
+
+    def test_ack_forms(self):
+        for t in ("ကျေးဇူးတင်ပါတယ်", "ကျေးဇူးပါဗျ", "ဟုဆရာ🙏🙏🙏",
+                  "ဟုကဲ့ပါ", "ဟုတ်ဗျ", "ဟုတ်ကဲ့ပါဗျာ့",
+                  "ဟုတ် ကျေးဇူးပါဗျ", "ဟုတ်ကဲ့ပါအစ်ကို",
+                  "ဟု ကျေးဇူးပါနော်", "ဟုတ် ကျေးဇူးတင်ပါတယ်ဗျ",
+                  "ကျေးဇူးပါရှင့် သုံးကြည့်လိုက်မယ်နော်",
+                  "ကျေဇူးအထူးပါဗျာ့", "ရတယ်ရှင့်"):
+            self.assertIn("ack", core.classify(t), t)

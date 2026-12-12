@@ -1314,6 +1314,16 @@ _ANSWERABLE_WHILE_WAITING = {
     # sharing question while waiting gets its answer too — all are
     # real questions with reply_only answers.
     "availability", "extend_beyond", "check_ask", "multi_device",
+    # v1.2.17: VLESS / other-brand / refund / admin-handoff /
+    # service / free-month / expiry / account / server-choice /
+    # download / copy-fail / how-to-buy questions while waiting
+    # get their answers too (escalate_reply also alerts the owner).
+    "vless_ask", "other_vpn", "refund", "admin_handoff",
+    "service_ask", "free_month_ask", "expiry_ask", "account_ask",
+    "server_choice", "deictic_server", "download_link",
+    "copy_fail", "how_to_buy", "multi_key", "key_confirm",
+    "slip_note_apology", "try_report", "retest_ask",
+    "swap_consent",
 }
 
 
@@ -1386,6 +1396,18 @@ async def _answer_while_waiting(update, context, st, user, customer,
             update, context,
             replies[0] if replies else "အစမ်းကီးလေးတွေပါဗျ 😊",
             closing="စမ်းပြီးရင် ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ 🙏")
+        state_mod.save(st)
+        return True
+    if action == "escalate_reply":
+        # (v1.2.17) VLESS / refund / admin-handoff while waiting:
+        # answer + alert the owner, waiting state untouched.
+        for r in replies:
+            await _send(update, context, r)
+        await _alert_owner(context, st, user.id, customer,
+                           "escalate_reply",
+                           f"{sorted(intents & _ANSWERABLE_WHILE_WAITING)}",
+                           "ဝယ်သူကို ပြန်ဖြေထားပြီး admin ကြည့်ဖို့ "
+                           "ပြောထားပါတယ်ဗျ")
         state_mod.save(st)
         return True
     if action not in ("reply_only", "follow_up") or not replies:
@@ -1509,6 +1531,20 @@ async def on_text(update, context):
         return
     text_months = detect_months(text)
     text_server = detect_server(text)
+    # Delegation (v1.2.17): "အဆင်ပြေတာပေးပါ" while the bot is
+    # asking — expecting server defaults to SG, expecting key
+    # name uses the Telegram display name. The plan then flows
+    # normally (slip still required before any issue).
+    if "any_ok" in intents:
+        if customer.get("expecting") == "server" and not text_server:
+            text_server = "SG"
+            customer["server"] = "SG"
+            customer.pop("expecting", None)
+        elif customer.get("expecting") == "key_name":
+            customer["key_name"] = clean_tag_name(
+                customer.get("name") or "Customer", user.id)
+            customer.pop("expecting", None)
+            customer["plan_fresh"] = True
     months = text_months or customer.get("months")
     server = text_server or customer.get("server")
     if months:
@@ -1755,6 +1791,50 @@ async def on_text(update, context):
             update, context,
             replies[0] if replies else "အစမ်းကီးလေးတွေပါဗျ 😊",
             closing="စမ်းပြီးရင် ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ 🙏")
+    elif action == "escalate_reply":
+        # (v1.2.17) VLESS / refund / admin-handoff: warm reply to
+        # the customer + immediate owner alert + escalation log.
+        for r in replies:
+            await _send(update, context, r)
+        kind = ("vless" if "vless_ask" in intents else
+                "refund" if "refund" in intents else "admin_handoff")
+        log_escalation(kind, "escalated",
+                       os.path.dirname(state_mod.STATE_PATH))
+        await _alert_owner(context, st, user.id, customer, kind,
+                           f"{kind} မေးလာပါတယ်: {text[:80]}",
+                           "ဝယ်သူကို ပြန်ဖြေထားပြီး admin ကြည့်ဖို့ "
+                           "ပြောထားပါတယ်ဗျ")
+    elif action == "resend_key":
+        # (v1.2.17) "Key လေး ပို့ပေးပါဗျ" — re-send the latest
+        # bought key (link recovered from its panel). No bought
+        # key on record: ask for the slip, never invent one.
+        owned = _owned_keys(st, user.id)
+        link = None
+        if owned:
+            latest = owned[-1]
+            try:
+                link = await asyncio.to_thread(
+                    panels.recover_link, latest["server"],
+                    latest["tag"], PANEL_PASSWORD)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("resend recover_link failed: %s", exc)
+        if link:
+            await _send(update, context,
+                        "ဟုတ်ကဲ့ဗျ 😊 ကီးလေး ပြန်ပို့ပေးလိုက်ပါပြီနော် 🙏")
+            await _send_key(context, update.effective_chat.id, link)
+        elif owned:
+            await _send(update, context,
+                        "ခဏလေးစောင့်ပေးနော် 🙏 ကီးလေး စစ်ပြီး "
+                        "ပြန်ပို့ပေးပါ့မယ်ဗျ။")
+            await _alert_owner(context, st, user.id, customer,
+                               "resend_failed",
+                               f"{owned[-1]['tag']} link ပြန်ယူမရဘူး",
+                               "ဝယ်သူကို စောင့်ခိုင်းထားပါတယ်ဗျ")
+        else:
+            await _send(update, context,
+                        "ဟုတ်ကဲ့ဗျ 😊 ဝယ်ထားတဲ့ slip လေး "
+                        "ပို့ပေးပါဗျ — စစ်ပြီးတာနဲ့ ကီးလေး "
+                        "ပို့ပေးပါ့မယ်နော် 🙏")
     else:
         for r in replies:
             await _send(update, context, r)
