@@ -10,13 +10,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "5405888258") or 5405888258)
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "KHP25")
 
 # Bot version — bump on every release. /version reports it, so a
 # stale process on the VPS is visible from the chat alone.
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "data"))
 STATE_PATH = os.environ.get(
@@ -76,7 +75,13 @@ PANELS = {
 }
 
 GB = 1073741824
-PLANS = {1: (400 * GB, 4000), 2: (1000 * GB, 7000), 3: (1500 * GB, 10000)}
-AMOUNT_TO_MONTHS = {4000: 1, 7000: 2, 10000: 3}
+# v1.4.0 (user 2026-12-19): 4/5/6-month plans added.
+PLANS = {1: (400 * GB, 4000), 2: (1000 * GB, 7000),
+         3: (1500 * GB, 10000), 4: (2000 * GB, 13000),
+         5: (2500 * GB, 16000), 6: (3000 * GB, 18000)}
+AMOUNT_TO_MONTHS = {price: m for m, (_gb, price) in PLANS.items()}
+# Panel entry ids of the sales servers (Family Panel API, v1.4.0).
+PANEL_SERVER_IDS = {"SG": 3, "TH": 70, "JP": 9}
+SERVER_FLAGS = {"SG": "🇸🇬", "JP": "🇯🇵", "TH": "🇹🇭"}
 PAY_KPAY = "09763423467"
 PAY_WAVE = "09668560403"

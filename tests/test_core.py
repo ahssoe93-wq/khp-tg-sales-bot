@@ -16,7 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bot import panels, sales_core as core, testkey  # noqa: E402
+from bot import panels, sales_core as core  # noqa: E402
 
 SLIP = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                     "test_slip_heinh_tet.jpg")
@@ -1138,278 +1138,6 @@ class TestBlueBgOcrV12(unittest.TestCase):
         self.assertEqual(out.get("date"), "03/12/2026")
 
 
-class TestTestkeyV121(unittest.TestCase):
-    """v1.2.1: sslocal must resolve from the venv bin (the VPS
-    install puts it there, NOT on the systemd service PATH) — and
-    a test that cannot run must NAME the cause."""
-
-    _LINK = ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0cGFzc3dvcmQ"
-             "@khp-pre8s.hi-hi.giize.com:1081#SG-Test")
-
-    def test_resolve_finds_venv_sslocal_when_not_on_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bindir = os.path.join(tmp, "bin")
-            os.makedirs(bindir)
-            fake = os.path.join(bindir, "sslocal")
-            with open(fake, "w") as fh:
-                # v1.2.2: the resolver checks the version — the fake
-                # must report a rust-style (1.x) version to be used.
-                fh.write("#!/bin/sh\necho 'shadowsocks 1.21.2'\n")
-            os.chmod(fake, 0o755)
-            fake_python = os.path.join(bindir, "python")
-            real_isfile = os.path.isfile
-
-            def _isfile(p):
-                if p == "/usr/local/bin/sslocal":
-                    return False
-                return real_isfile(p)
-
-            with mock.patch.object(testkey.sys, "executable",
-                                   fake_python), \
-                 mock.patch.object(testkey.shutil, "which",
-                                   return_value=None), \
-                 mock.patch.object(testkey.os.path, "isfile",
-                                   side_effect=_isfile):
-                self.assertEqual(testkey.resolve_sslocal(), fake)
-
-    def test_resolve_returns_none_when_nowhere(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bindir = os.path.join(tmp, "bin")
-            os.makedirs(bindir)
-            fake_python = os.path.join(bindir, "python")
-            real_isfile = os.path.isfile
-
-            def _isfile(p):
-                if p == "/usr/local/bin/sslocal":
-                    return False
-                return real_isfile(p)
-
-            with mock.patch.object(testkey.sys, "executable",
-                                   fake_python), \
-                 mock.patch.object(testkey.shutil, "which",
-                                   return_value=None), \
-                 mock.patch.object(testkey.os.path, "isfile",
-                                   side_effect=_isfile):
-                self.assertIsNone(testkey.resolve_sslocal())
-
-    def test_test_key_fails_cleanly_without_sslocal(self):
-        with mock.patch.object(testkey, "resolve_sslocal",
-                               return_value=None):
-            ok, ip = testkey.test_key(self._LINK, "172.236.141.190")
-        self.assertFalse(ok)
-        self.assertEqual(ip, "")
-        self.assertIn("sslocal not found", testkey.LAST_ERROR)
-
-    def test_test_key_success_when_sslocal_resolves(self):
-        proc = mock.Mock()
-        proc.wait.return_value = 0
-        curl_result = mock.Mock()
-        curl_result.stdout = "172.236.141.190\n"
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("https_proxy", "HTTPS_PROXY")}
-        with mock.patch.object(testkey, "resolve_sslocal",
-                               return_value="/usr/bin/sslocal"), \
-             mock.patch.object(testkey.subprocess, "Popen",
-                               return_value=proc), \
-             mock.patch.object(testkey.subprocess, "run",
-                               return_value=curl_result), \
-             mock.patch.object(testkey, "_port_open",
-                               return_value=True), \
-             mock.patch.dict(os.environ, env, clear=True):
-            ok, ip = testkey.test_key(self._LINK, "172.236.141.190")
-        self.assertTrue(ok)
-        self.assertEqual(ip, "172.236.141.190")
-        self.assertIsNone(testkey.LAST_ERROR)
-
-    def test_issue_key_error_names_missing_sslocal(self):
-        plan = {"tag": "Test__3_3_2027", "server": "SG",
-                "total_gb": 400 * 1073741824, "marzban_expire": 0,
-                "xui_expiry_ms": 0}
-        with mock.patch.object(panels, "unique_tag",
-                               return_value="Test__3_3_2027"), \
-             mock.patch.object(panels, "create_on_server",
-                               return_value=(True, self._LINK, None)), \
-             mock.patch.object(panels, "delete_on_server",
-                               return_value=True), \
-             mock.patch.object(testkey, "resolve_sslocal",
-                               return_value=None):
-            ok, out_link, err = panels.issue_key(plan, "pw")
-        self.assertFalse(ok)
-        self.assertIsNone(out_link)
-        self.assertIn("sslocal not found", err)
-
-    def test_issue_key_succeeds_when_test_connect_passes(self):
-        plan = {"tag": "Test__3_3_2027", "server": "SG",
-                "total_gb": 400 * 1073741824, "marzban_expire": 0,
-                "xui_expiry_ms": 0}
-        with mock.patch.object(panels, "unique_tag",
-                               return_value="Test__3_3_2027"), \
-             mock.patch.object(panels, "create_on_server",
-                               return_value=(True, self._LINK, None)), \
-             mock.patch.object(panels, "test_key",
-                               return_value=(True, "172.236.141.190")):
-            ok, out_link, err = panels.issue_key(plan, "pw")
-        self.assertTrue(ok)
-        self.assertEqual(out_link, self._LINK)
-        self.assertIsNone(err)
-
-
-class TestTestkeyV122(unittest.TestCase):
-    """v1.2.2: the classic Python shadowsocks 2.8.2 does NOT support
-    AEAD ciphers (chacha20-ietf-poly1305) — live /ok failure
-    2026-12-03 05:42: "method chacha20-ietf-poly1305 not supported".
-    Only the shadowsocks-rust binary (1.x version) may run a
-    test-connect; a classic-only server must fail with the cipher
-    named, never the generic "test-connect failed" line."""
-
-    _LINK = ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0cGFzc3dvcmQ"
-             "@khp-pre8s.hi-hi.giize.com:1081#SG-Test")
-
-    def _make_fake(self, bindir, version):
-        fake = os.path.join(bindir, "sslocal")
-        with open(fake, "w") as fh:
-            fh.write("#!/bin/sh\necho '%s'\n" % version)
-        os.chmod(fake, 0o755)
-        return fake
-
-    def test_resolve_prefers_rust_bin_over_venv_sslocal(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bindir = os.path.join(tmp, "bin")
-            os.makedirs(bindir)
-            self._make_fake(bindir, "shadowsocks 1.21.2")
-            fake_python = os.path.join(bindir, "python")
-            real_isfile = os.path.isfile
-            real_access = os.access
-
-            def _isfile(p):
-                if p == "/usr/local/bin/sslocal":
-                    return True
-                return real_isfile(p)
-
-            def _access(p, mode):
-                if p == "/usr/local/bin/sslocal":
-                    return True
-                return real_access(p, mode)
-
-            version = mock.Mock()
-            version.stdout = "shadowsocks 1.21.2\n"
-            version.stderr = ""
-            with mock.patch.object(testkey.sys, "executable",
-                                   fake_python), \
-                 mock.patch.object(testkey.shutil, "which",
-                                   return_value=None), \
-                 mock.patch.object(testkey.os.path, "isfile",
-                                   side_effect=_isfile), \
-                 mock.patch.object(testkey.os, "access",
-                                   side_effect=_access), \
-                 mock.patch.object(testkey.subprocess, "run",
-                                   return_value=version):
-                self.assertEqual(testkey.resolve_sslocal(),
-                                 "/usr/local/bin/sslocal")
-
-    def test_resolve_skips_python_sslocal_for_rust(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bindir = os.path.join(tmp, "bin")
-            os.makedirs(bindir)
-            self._make_fake(bindir, "shadowsocks 2.8.2")
-            fake_python = os.path.join(bindir, "python")
-            real_isfile = os.path.isfile
-            real_access = os.access
-
-            def _isfile(p):
-                if p == "/usr/local/bin/sslocal":
-                    return True
-                return real_isfile(p)
-
-            def _access(p, mode):
-                if p == "/usr/local/bin/sslocal":
-                    return True
-                return real_access(p, mode)
-
-            def _version(cmd, **kw):
-                out = mock.Mock()
-                if cmd[0] == "/usr/local/bin/sslocal":
-                    out.stdout = "shadowsocks 1.21.2\n"
-                else:
-                    out.stdout = "shadowsocks 2.8.2\n"
-                out.stderr = ""
-                return out
-
-            with mock.patch.object(testkey.sys, "executable",
-                                   fake_python), \
-                 mock.patch.object(testkey.shutil, "which",
-                                   return_value=None), \
-                 mock.patch.object(testkey.os.path, "isfile",
-                                   side_effect=_isfile), \
-                 mock.patch.object(testkey.os, "access",
-                                   side_effect=_access), \
-                 mock.patch.object(testkey.subprocess, "run",
-                                   side_effect=_version):
-                self.assertEqual(testkey.resolve_sslocal(),
-                                 "/usr/local/bin/sslocal")
-
-    def test_test_key_names_cipher_problem_with_only_python_sslocal(self):
-        # The real version check runs against the fake script —
-        # no mocking of the version call here.
-        with tempfile.TemporaryDirectory() as tmp:
-            bindir = os.path.join(tmp, "bin")
-            os.makedirs(bindir)
-            self._make_fake(bindir, "shadowsocks 2.8.2")
-            fake_python = os.path.join(bindir, "python")
-            real_isfile = os.path.isfile
-
-            def _isfile(p):
-                if p == "/usr/local/bin/sslocal":
-                    return False
-                return real_isfile(p)
-
-            with mock.patch.object(testkey.sys, "executable",
-                                   fake_python), \
-                 mock.patch.object(testkey.shutil, "which",
-                                   return_value=None), \
-                 mock.patch.object(testkey.os.path, "isfile",
-                                   side_effect=_isfile):
-                ok, ip = testkey.test_key(self._LINK, "172.236.141.190")
-        self.assertFalse(ok)
-        self.assertEqual(ip, "")
-        self.assertIn("chacha20-ietf-poly1305", testkey.LAST_ERROR)
-
-    def test_issue_key_error_names_cipher_problem(self):
-        # Owner-facing: /ok on a classic-only server must surface
-        # the cipher problem, not the generic failure line.
-        plan = {"tag": "Test__3_3_2027", "server": "SG",
-                "total_gb": 400 * 1073741824, "marzban_expire": 0,
-                "xui_expiry_ms": 0}
-        with tempfile.TemporaryDirectory() as tmp:
-            bindir = os.path.join(tmp, "bin")
-            os.makedirs(bindir)
-            self._make_fake(bindir, "shadowsocks 2.8.2")
-            fake_python = os.path.join(bindir, "python")
-            real_isfile = os.path.isfile
-
-            def _isfile(p):
-                if p == "/usr/local/bin/sslocal":
-                    return False
-                return real_isfile(p)
-
-            with mock.patch.object(panels, "unique_tag",
-                                   return_value="Test__3_3_2027"), \
-                 mock.patch.object(panels, "create_on_server",
-                                   return_value=(True, self._LINK, None)), \
-                 mock.patch.object(panels, "delete_on_server",
-                                   return_value=True), \
-                 mock.patch.object(testkey.sys, "executable",
-                                   fake_python), \
-                 mock.patch.object(testkey.shutil, "which",
-                                   return_value=None), \
-                 mock.patch.object(testkey.os.path, "isfile",
-                                   side_effect=_isfile):
-                ok, out_link, err = panels.issue_key(plan, "pw")
-        self.assertFalse(ok)
-        self.assertIsNone(out_link)
-        self.assertIn("chacha20-ietf-poly1305", err)
-
-
 class TestStalePlanV121(unittest.TestCase):
     """v1.2.1: the bot must NEVER declare months/server the customer
     did not state in THIS conversation — no stored-plan declaration
@@ -2204,108 +1932,6 @@ class TestTeachingV1215(unittest.TestCase):
         self.assertNotIn("ဆာဗာ ဆာဗာ", replies[0])
 
 
-class _FakeMarzbanPanel:
-    """Minimal Marzban client stub: get_user only."""
-    def __init__(self, user=None):
-        self._user = user
-
-    def login(self):
-        return True
-
-    def get_user(self, tag):
-        return self._user
-
-
-class _FakeXuiPanel:
-    """Minimal 3X-UI client stub: find_in_inbound only."""
-    def __init__(self, found=None):
-        self._found = found
-
-    def login(self):
-        return True
-
-    def find_in_inbound(self, tag):
-        return self._found, "Outline"
-
-
-class TestCreateTimeoutRecoveryV1215(unittest.TestCase):
-    """v1.2.15 — Dec 4 01:00 Khwar Gyi: the Marzban create POST
-    timed out but the user had landed on TH-XI. The bot must check
-    the panel before failing, or a retry creates a duplicate key
-    (unique_tag appends 2)."""
-
-    def _plan(self, server="TH"):
-        return {"server": server, "tag": "KhwarGyi__4_3_2027",
-                "total_gb": 1500 * core.GB,
-                "marzban_expire": 1804095000,
-                "xui_expiry_ms": 1804095000000}
-
-    def _patches(self, panel):
-        return (mock.patch.object(
-                    panels, "unique_tag",
-                    return_value="KhwarGyi__4_3_2027"),
-                mock.patch.object(
-                    panels, "create_on_server",
-                    return_value=(False, None,
-                                  "TH create error: timed out")),
-                mock.patch.object(
-                    panels, "panel_for", return_value=panel))
-
-    def test_marzban_timeout_recovers_landed_key(self):
-        user = {"username": "KhwarGyi__4_3_2027",
-                "proxies": {"shadowsocks": {
-                    "password": "rec0veredpw",
-                    "method": "chacha20-ietf-poly1305"}}}
-        p1, p2, p3 = self._patches(_FakeMarzbanPanel(user))
-        with p1, p2, p3, mock.patch.object(
-                panels, "test_key",
-                return_value=(True, "157.85.98.70")):
-            ok, link, err = panels.issue_key(self._plan(), "pw")
-        self.assertTrue(ok, err)
-        self.assertIsNone(err)
-        self.assertTrue(link.startswith("ss://"))
-        self.assertIn("th157.premiumx.giize.com:1081", link)
-        userinfo = link[5:].split("@")[0]
-        decoded = base64.b64decode(
-            userinfo + "=" * (-len(userinfo) % 4)).decode()
-        self.assertEqual(decoded, "chacha20-ietf-poly1305:rec0veredpw")
-
-    def test_xui_timeout_recovers_landed_key(self):
-        found = {"password": "xuipw",
-                 "method": "chacha20-ietf-poly1305",
-                 "totalGB": 1610612736000,
-                 "expiryTime": 1804095000000}
-        p1, p2, p3 = self._patches(_FakeXuiPanel(found))
-        with p1, p2, p3, mock.patch.object(
-                panels, "test_key",
-                return_value=(True, "38.143.181.71")):
-            ok, link, err = panels.issue_key(
-                self._plan(server="JP"), "pw")
-        self.assertTrue(ok, err)
-        self.assertIsNone(err)
-        self.assertTrue(link.startswith("ss://"))
-        self.assertIn("khp-pre2j-telegram-khp25-viber-09773510813"
-                          ".thankyouall.giize.com:1080", link)
-
-    def test_timeout_without_landed_key_still_fails(self):
-        p1, p2, p3 = self._patches(_FakeMarzbanPanel(None))
-        with p1, p2, p3:
-            ok, link, err = panels.issue_key(self._plan(), "pw")
-        self.assertFalse(ok)
-        self.assertIsNone(link)
-        self.assertIn("timed out", err)
-
-    def test_recovery_lookup_error_is_not_landed(self):
-        p1, p2 = self._patches(_FakeMarzbanPanel(None))[:2]
-        with p1, p2, mock.patch.object(
-                panels, "panel_for",
-                side_effect=RuntimeError("panel down")):
-            ok, link, err = panels.issue_key(self._plan(), "pw")
-        self.assertFalse(ok)
-        self.assertIsNone(link)
-        self.assertIn("timed out", err)
-
-
 class TestTeachingV1216(unittest.TestCase):
     """v1.2.16 — daily teaching 2026-12-05 (watermark 2026-12-03):
     Dec 4 @KHP25 phrases that still hit the unknown fallback."""
@@ -2750,7 +2376,7 @@ class TestSalesServersV1218(unittest.TestCase):
 
     def test_panels_match_family_panel_sales_servers(self):
         from bot.config import PANELS, VERSION
-        self.assertEqual(VERSION, "1.3.0")
+        self.assertEqual(VERSION, "1.4.0")
         self.assertEqual(PANELS["SG"]["label"], "PRE6S (SG)")
         self.assertEqual(PANELS["SG"]["kind"], "xui")
         self.assertEqual(PANELS["SG"]["share_host"],
@@ -2766,8 +2392,108 @@ class TestSalesServersV1218(unittest.TestCase):
         self.assertEqual(PANELS["JP"]["share_port"], 1080)
         self.assertIn("khp-pre2j", PANELS["JP"]["share_host"])
 
-    def test_xui_cookie_is_per_server(self):
-        # SG and JP are both 3X-UI now — one shared cookie file
-        # would clobber each other's login session.
-        self.assertNotEqual(panels.Xui("SG", "pw").cookie,
-                            panels.Xui("JP", "pw").cookie)
+    def test_panel_server_ids(self):
+        from bot.config import PANEL_SERVER_IDS
+        self.assertEqual(PANEL_SERVER_IDS,
+                         {"SG": 3, "TH": 70, "JP": 9})
+
+
+class TestPanelApiV140(unittest.TestCase):
+    """v1.4.0: issuing via Family Panel API only (mocked _call)."""
+
+    def _plan(self, months=6, server="SG"):
+        plan = core.plan_key({"name": "Tester", "form": None},
+                             months, server, 999)
+        return plan
+
+    def test_issue_key_adds_with_actual_price_and_diagnoses(self):
+        calls = []
+        def fake_call(method, path, payload=None, timeout=60):
+            calls.append((method, path, payload))
+            if path.endswith("/add-key"):
+                return {"ok": True, "name": "Tester__19_6_2027",
+                        "link": "ss://x@h:1080#Tester",
+                        "expiry": "2027-06-19", "expiry_ts": 1810000000,
+                        "gb": 3000, "price_ks": 18000,
+                        "limit": 3000 * 1073741824}
+            return {"ok": True, "checks": [
+                {"key": "test_connect", "ok": True,
+                 "detail": "OK in 20 ms"}]}
+        plan = self._plan()
+        with mock.patch.object(panels, "_call", fake_call):
+            ok, link, err = panels.issue_key(plan)
+        self.assertTrue(ok, err)
+        self.assertEqual(plan["tag"], "Tester__19_6_2027")
+        add = calls[0]
+        self.assertEqual(add[1], "/api/server/3/add-key")
+        self.assertEqual(add[2]["months"], 6)
+        self.assertEqual(add[2]["gb"], 3000)
+        self.assertEqual(add[2]["actual_price"], 18000)
+        self.assertEqual(add[2]["channel"], "tg")
+        self.assertFalse(add[2]["credit"])
+        self.assertTrue(calls[1][1].endswith("/diagnose"))
+
+    def test_issue_key_misprice_deletes_and_fails(self):
+        calls = []
+        def fake_call(method, path, payload=None, timeout=60):
+            calls.append(path)
+            if path.endswith("/add-key"):
+                return {"ok": True, "name": "Tester__19_6_2027",
+                        "link": "ss://x@h:1080#Tester",
+                        "expiry": "2027-06-19", "gb": 3000,
+                        "price_ks": 0, "limit": 1}
+            return {"ok": True, "gone": True}
+        with mock.patch.object(panels, "_call", fake_call):
+            ok, link, err = panels.issue_key(self._plan())
+        self.assertFalse(ok)
+        self.assertIn("mismatch", err)
+        self.assertTrue(any(p.endswith("/delete-key")
+                            for p in calls))
+
+    def test_issue_key_probe_fail_deletes_and_fails(self):
+        def fake_call(method, path, payload=None, timeout=60):
+            if path.endswith("/add-key"):
+                return {"ok": True, "name": "Tester__19_6_2027",
+                        "link": "ss://x@h:1080#Tester",
+                        "expiry": "2027-06-19", "gb": 3000,
+                        "price_ks": 18000, "limit": 1}
+            if path.endswith("/diagnose"):
+                return {"ok": True, "checks": [
+                    {"key": "test_connect", "ok": False,
+                     "detail": "timeout"}]}
+            return {"ok": True, "gone": True}
+        with mock.patch.object(panels, "_call", fake_call):
+            ok, link, err = panels.issue_key(self._plan())
+        self.assertFalse(ok)
+        self.assertIn("test-connect failed", err)
+
+    def test_swap_key_moves_via_panel(self):
+        calls = []
+        def fake_call(method, path, payload=None, timeout=60):
+            calls.append((path, payload))
+            if path.endswith("/move"):
+                return {"ok": True, "name": "Tester_400GB__19_1_2027",
+                        "link": "ss://x@th:1081#Tester"}
+            return {"ok": True, "checks": [
+                {"key": "test_connect", "ok": True, "detail": "OK"}]}
+        with mock.patch.object(panels, "_call", fake_call):
+            ok, link, name, err = panels.swap_key(
+                {}, "TH", None, False,
+                ("SG", "Tester__19_1_2027", 0, 0, 0))
+        self.assertTrue(ok, err)
+        self.assertEqual(name, "Tester_400GB__19_1_2027")
+        self.assertEqual(calls[0][0],
+                         "/api/server/3/clients/"
+                         "Tester__19_1_2027/move")
+        self.assertEqual(calls[0][1], {"target_server_id": 70})
+
+    def test_plans_4_5_6(self):
+        from bot.config import AMOUNT_TO_MONTHS, PLANS
+        self.assertEqual(PLANS[4][1], 13000)
+        self.assertEqual(PLANS[5][1], 16000)
+        self.assertEqual(PLANS[6][1], 18000)
+        self.assertEqual(AMOUNT_TO_MONTHS[13000], 4)
+        self.assertEqual(AMOUNT_TO_MONTHS[16000], 5)
+        self.assertEqual(AMOUNT_TO_MONTHS[18000], 6)
+        self.assertEqual(core.detect_months("၆ လ"), 6)
+        self.assertEqual(core.detect_months("4 months"), 4)

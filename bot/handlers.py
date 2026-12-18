@@ -39,9 +39,9 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from . import panels, state as state_mod
-from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
-                     PANELS, PAY_KPAY, PAY_WAVE, PLANS, TRIAL_LINKS,
-                     VERSION)
+from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANELS,
+                     PAY_KPAY, PAY_WAVE, PLANS, SERVER_FLAGS,
+                     TRIAL_LINKS, VERSION)
 from .sales_core import (MM, CREDIT_DAYS, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
                          classify_photo,
                          clean_tag_name, count_escalations_today, decide,
@@ -90,6 +90,9 @@ MONTHS_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("၁ လ 400GB — ၄,၀၀၀ ကျပ်", callback_data="buy:m:1")],
     [InlineKeyboardButton("၂ လ 1000GB — ၇,၀၀၀ ကျပ်", callback_data="buy:m:2")],
     [InlineKeyboardButton("၃ လ 1500GB — ၁၀,၀၀၀ ကျပ်", callback_data="buy:m:3")],
+    [InlineKeyboardButton("၄ လ 2000GB — ၁၃,၀၀၀ ကျပ်", callback_data="buy:m:4")],
+    [InlineKeyboardButton("၅ လ 2500GB — ၁၆,၀၀၀ ကျပ်", callback_data="buy:m:5")],
+    [InlineKeyboardButton("၆ လ 3000GB — ၁၈,၀၀၀ ကျပ်", callback_data="buy:m:6")],
     [InlineKeyboardButton("⬅️ နောက်သို့", callback_data="buy:back:server"),
      InlineKeyboardButton("❌ ပယ်ဖျက်မယ်", callback_data="buy:cancel")],
 ])
@@ -100,7 +103,9 @@ NAME_KB = InlineKeyboardMarkup([
      InlineKeyboardButton("❌ ပယ်ဖျက်မယ်", callback_data="buy:cancel")],
 ])
 
-PAYMENT_KB = InlineKeyboardMarkup([_CANCEL_ROW, _HOME_ROW])
+PAYMENT_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("⬅️ နောက်သို့", callback_data="buy:back:months")],
+    _CANCEL_ROW, _HOME_ROW])
 
 HELP_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("📩 Admin ထံ စာပို့မယ်",
@@ -139,7 +144,7 @@ OWNER_COMMANDS = CUSTOMER_COMMANDS + [
     BotCommand("ok", "Slip အတည်ပြုရန်"),
     BotCommand("no", "Slip ပယ်ရန်"),
     BotCommand("credit", "အကြွေးစာရင်း"),
-    BotCommand("swaps", "ကီးချိန်းစာရင်း"),
+    BotCommand("swaps", "ကီးပြောင်းစာရင်း"),
     BotCommand("serverfixed", "Server ပြန်ကောင်းကြောင်း အကြောင်းကြားရန်"),
     BotCommand("broadcast", "ဝယ်သူအားလုံးထံ စာပို့ရန်"),
 ]
@@ -149,7 +154,10 @@ def _price_text():
     return ("💰 ဈေးနှုန်း\n\n"
             "၁ လ 400GB — ၄,၀၀၀ ကျပ်\n"
             "၂ လ 1000GB — ၇,၀၀၀ ကျပ်\n"
-            "၃ လ 1500GB — ၁၀,၀၀၀ ကျပ်")
+            "၃ လ 1500GB — ၁၀,၀၀၀ ကျပ်\n"
+            "၄ လ 2000GB — ၁၃,၀၀၀ ကျပ်\n"
+            "၅ လ 2500GB — ၁၆,၀၀၀ ကျပ်\n"
+            "၆ လ 3000GB — ၁၈,၀၀၀ ကျပ်")
 
 
 def _payment_text():
@@ -189,9 +197,25 @@ def _owner_who(customer, user_id):
     return f"{name} (id {user_id})"
 
 
-def _owned_keys(st, user_id):
-    return [k for k in st.get("issued_keys", [])
+def _owned_keys(st, user_id, active_only=False):
+    keys = [k for k in st.get("issued_keys", [])
             if k.get("buyer_user_id") == user_id]
+    if not active_only:
+        return keys
+    # v1.4.0: change/renew lists — one row per name+server (latest
+    # record wins), expired keys hidden. Repeated test issues had
+    # shown the same name 3x (user 2026-12-19).
+    now_ms = int(now_mm().timestamp() * 1000)
+    best = {}
+    for k in keys:
+        if (k.get("expiry_ms") or 0) <= now_ms:
+            continue
+        key = (k.get("tag"), k.get("server"))
+        if key not in best or (k.get("issued_ms") or 0) >= \
+                (best[key].get("issued_ms") or 0):
+            best[key] = k
+    return sorted(best.values(),
+                  key=lambda k: k.get("issued_ms") or 0, reverse=True)
 
 
 def _has_key(st, user_id):
@@ -228,19 +252,33 @@ async def _send(update, context, text, reply_markup=None, parse_mode=None,
 
 PASTE_LINE = "ကူးပြီး Outline app ထဲ paste လုပ်ပါဗျ 🙏"
 
-# Fuller closing for the /trial reply only (user 2026-12-19: the
-# short paste+buy lines needed a little more). Bought keys keep
-# the short PASTE_LINE above.
+# /trial message (user draft 2026-12-19 မနက် ၃:၅၉, batch v1.4.0):
+# prices first, then the 3 TEST servers, try-all-3 guidance, then
+# copy/connect + how-to video. Bought keys keep short PASTE_LINE.
+TRIAL_HEAD = (
+    "➡️ ၁ လ = ၄,၀၀၀ ကျပ်\n"
+    "➡️ ၂ လ = ၇,၀၀၀ ကျပ်\n"
+    "➡️ ၃ လ = ၁၀,၀၀၀ ကျပ်\n"
+    "➡️ ၄ လ = ၁၃,၀၀၀ ကျပ်\n"
+    "➡️ ၅ လ = ၁၆,၀၀၀ ကျပ်\n"
+    "➡️ ၆ လ = ၁၈,၀၀၀ ကျပ်\n\n"
+    "➡️➡️➡️ အောက်မှာ\n"
+    "SG 🇸🇬 / JP 🇯🇵 / TH 🇹🇭\n"
+    "မတူတဲ့ အစမ်းကီး TEST ဆာဗာ (၃) ခု ပေးထားပါတယ်။\n"
+    "၃ ရက် စမ်းသုံးနိုင်ပါတယ်။")
 TRIAL_CLOSING = (
+    "SG တစ်ခုတည်းကိုပဲ အစွဲမထားစေချင်ပါဘူးနော်။\n"
+    "နောက်ပိုင်း JP လည်း SIM / WIFI တော်တော်များများနဲ့ "
+    "ပိုအဆင်ပြေလာပါတယ်။\n\n"
+    "မိမိ SIM ကတ် / မိမိ WIFI နဲ့ အကိုက်ညီဆုံးသော "
+    "ဆာဗာကီးကို သိနိုင်ရန် (၃) ခုစလုံးကို စမ်းကြည့်ပါ။\n\n"
     "အပေါ်က ကီးတစ်ခုကို COPY CODE နှိပ်ပြီး ကူးပါ။\n"
     "ပြီးရင် Outline app ထဲမှာ Add Server ကိုနှိပ်ပြီး paste "
     "လုပ်ကာ Connect နှိပ်ပေးပါနော် 🙏\n\n"
     "အသုံးပြုနည်းကို <a href=\"https://t.me/SSH_and_Injectors/3\">"
     "ဒီ Video လေး</a> မှာ ကြည့်လို့ရပါတယ်ဗျ 👇\n\n"
-    "အစမ်းကီးက ဒီနေ့ကစပြီး ၃ ရက်၊ 200GB သုံးလို့ရပါတယ်ဗျ။\n"
-    "ဆာဗာတစ်ခု ချိတ်မရရင် ကျန်တဲ့ဆာဗာလေးတွေ "
-    "စမ်းကြည့်ပေးပါနော်။\n\n"
-    "ဝယ်ယူချင်ရင်တော့ အောက်က Menu လေးကနေ ရွေးပေးပါနော် 😊")
+    "အစမ်းသုံးပြီး ဝယ်ယူလိုပါက Key ဝယ်မယ် ခလုတ်ကို "
+    "နှိပ်ပြီး ဝယ်ယူနိုင်ပါတယ်ဗျ 😊")
 
 
 async def _send_key(context, chat_id, link):
@@ -281,13 +319,15 @@ async def _start_buy(update, context, st, user, customer, query=None):
     customer["expecting"] = "server"
     state_mod.save(st)
     await _show(update, context,
-                "🛒 Key ဝယ်မယ်နော်\n\nဘယ် Server လေး ယူမလဲဗျ — ရွေးပေးပါနော် 👇", SERVER_KB, query)
+                "🛒 ဟုတ်ကဲ့ _ SG JP TH ဆာဗာ ၃ ခုထဲက\n"
+                "ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ။\n"
+                "ခလုတ်လေးကိုနှိပ်ပြီး ရွေးပေးနော်။", SERVER_KB, query)
 
 
 async def _start_renew(update, context, st, user, customer, query=None):
     """Renew: pick an existing key, then months -> payment -> slip.
     A fresh key is issued for the new term (same server/name)."""
-    owned = _owned_keys(st, user.id)
+    owned = _owned_keys(st, user.id, active_only=True)
     if not owned:
         await _show(update, context,
                     "သက်တမ်းတိုးဖို့ ကီးလေး မတွေ့ဘူးဗျ 😊\n\n"
@@ -308,9 +348,9 @@ async def _ask_months(update, context, st, customer, query=None,
     customer["expecting"] = "months"
     state_mod.save(st)
     await _show(update, context,
-                ((head + "\n") if head else "")
-                + "ဘယ်နှစ်လ ယူမလဲဗျ — သက်တမ်းလေး ရွေးပေးပါနော် 👇\n\n"
-                + _price_text(),
+                ((head + "\n\n") if head else "")
+                + "ဘယ်နှစ်လယူမလဲဗျ\n"
+                + "သက်တမ်းလေးရွေးပေးပါနော် 👇",
                 MONTHS_KB, query)
 
 
@@ -336,9 +376,16 @@ async def _begin_payment(update, context, st, user, customer, query=None):
     renew = " (သက်တမ်းတိုး)" if customer.get("renew_tag") else ""
     await _show(update, context,
                 f"🧾 {server} — {months} လ{renew} — {price:,} ကျပ်\n\n"
-                f"ငွေလွှဲရန် —\n{_payment_text()}\n\n"
-                "Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။\n"
-                "လွှဲပြီးရင် Slip ပုံလေး ပို့ပေးပါဗျ 🙏",
+                "ငွေလွှဲရန် —\n\n"
+                f"💳 KPay — {PAY_KPAY} \n"
+                "     (U Aung Hein Soe)\n\n"
+                f"💳 Wave — {PAY_WAVE}       \n"
+                "     (Than Zaw Oo)\n\n"
+                "Note မှာ \"Payment\" လို့ပဲ \n"
+                "ရေးပြီး လွှဲပေးပါနော်။\n"
+                "လွှဲပြီးရင် Slip ပုံလေး ပို့ပေးပါခင်ဗျ ။ \n"
+                "မိတ်ဆွေနာမည် နဲ့ အဝယ်ကီးလေး \n"
+                "ချက်ချင်းထုတ်ပေးပါမယ်နော်။",
                 PAYMENT_KB, query)
 
 
@@ -419,8 +466,10 @@ async def _issue_flow(update, context, st, user, customer, months, server,
     when refused, or "issue_failed" when the panel/test failed.
     Callers that ignore the return still get the customer messaged
     (key, rejection, or escalation) — no slip ever ends silent."""
-    pw = PANEL_PASSWORD
     plan = plan_key(customer, months, server, user.id)
+    # v1.4.0 Panel API: credit/renew context for Panel recording.
+    plan["credit"] = bool(is_credit)
+    plan["renew_tag"] = customer.get("renew_tag")
     # Every txn candidate the slip carries — the /ok path only has
     # the stored txn (the pending strips raw_text/qr_text), and the
     # stored txn may be an OCR fragment, so ALL of them are checked.
@@ -479,7 +528,7 @@ async def _issue_flow(update, context, st, user, customer, months, server,
     # 04:34 — /ok died this way, twice).
     try:
         ok, link, err = await asyncio.to_thread(
-            panels.issue_key, plan, pw, False)
+            panels.issue_key, plan, None, False)
     except Exception as exc:  # noqa: BLE001
         ok, link, err = False, None, f"issue exception: {exc}"
     if not ok:
@@ -784,10 +833,14 @@ async def _send_trial_keys(update, context, intro, closing=None,
     # Default (/trial + menu) gets the fuller TRIAL_CLOSING; a
     # custom closing (server-down note) keeps the short paste
     # line + that note, never the buy line.
-    tail = TRIAL_CLOSING if closing is None else (
-        f"{PASTE_LINE}\n\n{closing}")
+    if closing is None:
+        head = f"{intro} (၃ ရက်)\n\n{TRIAL_HEAD}"
+        tail = TRIAL_CLOSING
+    else:
+        head = f"{intro} (၃ ရက်)"
+        tail = f"{PASTE_LINE}\n\n{closing}"
     await _send(update, context,
-                f"{intro} (၃ ရက်)\n\n"
+                f"{head}\n\n"
                 f"SG 🇸🇬\n<pre>{TRIAL_LINKS['SG']}</pre>\n\n"
                 f"JP 🇯🇵\n<pre>{TRIAL_LINKS['JP']}</pre>\n\n"
                 f"TH 🇹🇭\n<pre>{TRIAL_LINKS['TH']}</pre>\n\n"
@@ -804,7 +857,7 @@ async def _send_trial_keys(update, context, intro, closing=None,
 async def _start_change(update, context, st, user, customer):
     """Customer-initiated key change. Ownership is checked against
     buyer_user_id in state — nobody can change someone else's key."""
-    owned = _owned_keys(st, user.id)
+    owned = _owned_keys(st, user.id, active_only=True)
     if not owned:
         await _send(update, context,
                     "ဝယ်ထားတဲ့ ကီးလေး မတွေ့ဘူးဗျ 😊\n\n"
@@ -818,10 +871,10 @@ async def _start_change(update, context, st, user, customer):
     kb = [[InlineKeyboardButton(
         f"{k['tag']} ({k['server']})",
         callback_data=f"chg:key:{k['tag']}")] for k in owned]
-    kb.append([InlineKeyboardButton("❌ မလုပ်တော့ဘူး",
+    kb.append([InlineKeyboardButton("❌ မပြောင်းတော့ဘူး",
                                     callback_data="chg:cancel")])
     await _send(update, context,
-                "ဘယ်ကီးလေးကို ချိန်းပေးရမလဲဗျ — ရွေးပေးပါနော် 👇",
+                "ဘယ်ကီးလေးကို ပြောင်းပေးရမလဲဗျ — ရွေးပေးပါနော် 👇",
                 reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -836,48 +889,41 @@ async def _ask_change_server(update, context, st, user, key):
                               callback_data="chg:srv:JP"),
          InlineKeyboardButton(f"🇹🇭 TH {'(အခု)' if key['server'] == 'TH' else ''}",
                               callback_data="chg:srv:TH")],
-        [InlineKeyboardButton("❌ မလုပ်တော့ဘူး", callback_data="chg:cancel")],
+        [InlineKeyboardButton("❌ မပြောင်းတော့ဘူး", callback_data="chg:cancel")],
     ])
     await _send(update, context,
-                f"{key['tag']} ({key['server']}) ကီးလေးကို ချိန်းပေးမယ်ဗျ။\n\n"
-                "ဘယ်ဆာဗာလေးနဲ့ ချိန်းပေးရမလဲနော် — "
+                f"{key['tag']} ({key['server']}) ကီးလေးကို ပြောင်းပေးမယ်ဗျ။\n\n"
+                "ဘယ်ဆာဗာလေးနဲ့ ပြောင်းပေးရမလဲနော် — "
                 "အခု ဆာဗာအတိုင်းပဲ ထားချင်ရင် အခု ဆာဗာကို နှိပ်ပါဗျ 👇",
                 reply_markup=kb)
 
 
 async def _do_change(update, context, st, user, customer, target_server):
-    """Delete old FIRST, then issue fresh with same tag/expiry and
-    remaining GB. Test-connect before sending."""
+    """Panel move-key: same expiry, remaining GB, never a sale.
+    Test-connect (Panel diagnose probe) before sending."""
     change = customer.get("change") or {}
     tag = change.get("tag")
     if not tag:
-        await _send(update, context, "ချိန်းမယ့် ကီးလေး မတွေ့ဘူးဗျ — "
+        await _send(update, context, "ပြောင်းမယ့် ကီးလေး မတွေ့ဘူးဗျ — "
                                      "/change ကနေ ပြန်စပေးပါဗျ။")
         return
     owned = [k for k in _owned_keys(st, user.id) if k["tag"] == tag]
     if not owned:
         await _send(update, context,
                     "ဒီကီးလေးက သူဌေးရဲ့ ကီးမဟုတ်ဘူးဗျ 😊\n\n"
-                    "ကိုယ်ဝယ်ထားတဲ့ ကီးလေးပဲ ချိန်းလို့ရပါတယ်နော်။")
+                    "ကိုယ်ဝယ်ထားတဲ့ ကီးလေးပဲ ပြောင်းလို့ရပါတယ်နော်။")
         return
     key = owned[0]
-    old = await asyncio.to_thread(
-        panels.find_customer_key, clean_tag_name(customer["name"]),
-        PANEL_PASSWORD)
-    # Prefer the exact tag match over the prefix lookup.
-    if not old or old[1] != tag:
-        old = (key["server"], key["tag"],
-               key["expiry_ms"]
-               if PANELS[key["server"]]["kind"] == "xui"
-               else int(key["expiry_ms"] / 1000),
-               key["gb"] * GB, 0)
-    ok, link, named, err = await asyncio.to_thread(
-        panels.swap_key, customer, target_server, PANEL_PASSWORD, False,
-        old)
+    # v1.4.0: Panel move-key (same expiry, remaining GB, never a
+    # sale) — exact old server+tag from the bot record.
+    old = (key["server"], key["tag"], key.get("expiry_ms") or 0,
+           (key.get("gb") or 0) * GB, 0)
+    ok, link, new_name, err = await asyncio.to_thread(
+        panels.swap_key, customer, target_server, None, False, old)
     if not ok:
         log.warning("swap failed for %s: %s", tag, err)
         await _send(update, context,
-                    "တောင်းပန်ပါတယ်ဗျ 🙏 ကီးလေး ချိန်းပေးလို့ အဆင်မပြေဖြစ်နေပါတယ် — "
+                    "တောင်းပန်ပါတယ်ဗျ 🙏 ကီးလေး ပြောင်းပေးလို့ အဆင်မပြေဖြစ်နေပါတယ် — "
                     "စစ်ဆေးပြီး ပြန်ပို့ပေးပါ့မယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ။")
         await _escalate(update, context, st, user, customer,
                         f"SWAP FAILED {tag} -> {target_server}: {err}")
@@ -893,13 +939,14 @@ async def _do_change(update, context, st, user, customer, target_server):
     # apology — the key failed the customer, and SBH II takes
     # responsibility for that. A plain change request does not.
     apologize = bool(customer.pop("swap_apologize", None))
+    named = (new_name or tag).rsplit("__", 1)[-1]
     thank = swap_thank_you(customer.get("form"), target_server, named)
     if apologize:
         thank = ("အဆင်မပြေခဲ့တာ တောင်းပန်ပါတယ်ဗျ 🙏\n\n" + thank)
     await _send(update, context, thank)
     now_ms = int(now_mm().timestamp() * 1000)
     st["swaps"].append({
-        "old_tag": tag, "new_tag": tag, "server_old": key["server"],
+        "old_tag": tag, "new_tag": new_name or tag, "server_old": key["server"],
         "server_new": target_server, "buyer_user_id": user.id,
         "buyer_name": customer.get("name", ""),
         "swapped_ms": now_ms, "reason": "customer requested change"})
@@ -911,6 +958,7 @@ async def _do_change(update, context, st, user, customer, target_server):
     for k in st["issued_keys"]:
         if k["tag"] == tag and k.get("buyer_user_id") == user.id:
             k["server"] = target_server
+            k["tag"] = new_name or tag
             k["swapped_ms"] = now_ms
     customer.pop("change", None)
     customer.pop("troubleshooting", None)
@@ -934,7 +982,7 @@ async def _my_keys(update, context, st, user):
     lines = ["🔑 ကျွန်တော့်ကီးများ\n"]
     for k in owned:
         status = await asyncio.to_thread(
-            panels.get_key_status, k["server"], k["tag"], PANEL_PASSWORD)
+            panels.get_key_status, k["server"], k["tag"], None)
         if status:
             exp_ms, total, used = status
             exp = datetime.datetime.fromtimestamp(exp_ms / 1000, MM)
@@ -949,7 +997,7 @@ async def _my_keys(update, context, st, user):
                 k["expiry_ms"] / 1000, MM)
             lines.append(f"• {k['tag']} ({k['server']})\n"
                          f"  သက်တမ်း — {fmt_date_mm(exp)} အထိ")
-    lines.append("\nကီးချိန်းချင်ရင် /change လို့ ရိုက်ပေးပါဗျ 😊")
+    lines.append("\nကီးပြောင်းချင်ရင် /change လို့ ရိုက်ပေးပါဗျ 😊")
     await _send(update, context, "\n".join(lines), reply_markup=MAIN_MENU)
 
 
@@ -1115,7 +1163,7 @@ async def cmd_sales(update, context):
     lines.append("")
     notes = []
     for s in d["swaps"]:
-        notes.append(f"ကီးချိန်း — {s['name']} {s['tag']} "
+        notes.append(f"ကီးပြောင်း — {s['name']} {s['tag']} "
                      f"{s['from']} → {s['to']}")
     unpaid = [e for e in st.get("credit_queue", [])
               if not e.get("paid") and not e.get("deleted")]
@@ -1163,8 +1211,8 @@ async def cmd_ok(update, context):
     except ValueError:
         await _send(update, context, "သုံးပုံ — /ok <id> <SG|JP|TH> <လ>")
         return
-    if server not in ("SG", "JP", "TH") or months not in (1, 2, 3):
-        await _send(update, context, "ဆာဗာ SG/JP/TH၊ လ ၁/၂/၃ ပဲ ရပါတယ်ဗျ။")
+    if server not in ("SG", "JP", "TH") or months not in PLANS:
+        await _send(update, context, "ဆာဗာ SG/JP/TH၊ လ ၁-၆ ပဲ ရပါတယ်ဗျ။")
         return
     p = next((x for x in st.get("pending_slips", []) if x["id"] == pid),
              None)
@@ -1289,9 +1337,9 @@ async def cmd_swaps(update, context):
     st = context.bot_data["state"]
     swaps = st.get("swaps", [])[-10:]
     if not swaps:
-        await _send(update, context, "ကီးချိန်းထားတာ မရှိသေးပါဘူးဗျ။")
+        await _send(update, context, "ကီးပြောင်းထားတာ မရှိသေးပါဘူးဗျ။")
         return
-    lines = ["🔄 ကီးချိန်းထားတာများ (နောက်ဆုံး ၁၀ ခု)\n"]
+    lines = ["🔄 ကီးပြောင်းထားတာများ (နောက်ဆုံး ၁၀ ခု)\n"]
     for s in swaps:
         when = datetime.datetime.fromtimestamp(s["swapped_ms"] / 1000, MM)
         lines.append(f"• {s['buyer_name']} — {s['old_tag']} "
@@ -1421,7 +1469,9 @@ async def on_callback(update, context):
             customer["expecting"] = "server"
             state_mod.save(st)
             await _show(update, context,
-                        "🛒 Key ဝယ်မယ်နော်\n\nဘယ် Server လေး ယူမလဲဗျ — ရွေးပေးပါနော် 👇",
+                        "🛒 ဟုတ်ကဲ့ _ SG JP TH ဆာဗာ ၃ ခုထဲက\n"
+                "ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ။\n"
+                "ခလုတ်လေးကိုနှိပ်ပြီး ရွေးပေးနော်။",
                         SERVER_KB, query)
     elif data == "buy:back:months":
         await _ask_months(update, context, st, customer, query=query)
@@ -1464,7 +1514,7 @@ async def on_callback(update, context):
                 return
         state_mod.save(st)
         await _ask_months(update, context, st, customer, query=query,
-                          head=f"Server: {server}")
+                          head=f"Server: {server} {SERVER_FLAGS[server]}")
     elif data.startswith("buy:m:"):
         months = int(data.split(":")[2])
         customer["months"] = months
@@ -1475,7 +1525,9 @@ async def on_callback(update, context):
             customer["expecting"] = "server"
             state_mod.save(st)
             await _show(update, context,
-                        "🛒 Key ဝယ်မယ်နော်\n\nဘယ် Server လေး ယူမလဲဗျ — ရွေးပေးပါနော် 👇",
+                        "🛒 ဟုတ်ကဲ့ _ SG JP TH ဆာဗာ ၃ ခုထဲက\n"
+                "ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ။\n"
+                "ခလုတ်လေးကိုနှိပ်ပြီး ရွေးပေးနော်။",
                         SERVER_KB, query)
             return
         state_mod.save(st)
@@ -2059,7 +2111,7 @@ async def credit_job(context):
         try:
             status = await asyncio.to_thread(
                 panels.get_key_status, e["server"], e["key_tag"],
-                PANEL_PASSWORD)
+                None)
         except Exception:
             status = None
         if status:
@@ -2068,12 +2120,9 @@ async def credit_job(context):
                 {"at_ms": now_ms, "used": used})
             if used > 50 * GB and now_ms - e["issued_ms"] > 24 * 3600 * 1000:
                 try:
-                    p = panels.panel_for(e["server"], PANEL_PASSWORD)
-                    p.login()
-                    if PANELS[e["server"]]["kind"] == "xui":
-                        p.set_enable(e["key_tag"], False)
-                    else:
-                        p.set_status(e["key_tag"], "disabled")
+                    await asyncio.to_thread(
+                        panels.set_enabled, e["server"], e["key_tag"],
+                        False)
                     await context.bot.send_message(
                         chat_id=uid,
                         text="ကီးလေး ခဏပိတ်ထားပါတယ်ဗျ — "
@@ -2131,7 +2180,7 @@ async def credit_job(context):
             try:
                 await asyncio.to_thread(
                     panels.delete_on_server, e["server"], e["key_tag"],
-                    PANEL_PASSWORD)
+                    None)
             except Exception:
                 pass
             e["deleted"] = True
@@ -2219,7 +2268,7 @@ async def pending_job(context):
 async def health_job(context):
     """Every 30 min: panel login health. New DOWN -> alert the owner."""
     st = context.bot_data["state"]
-    ups = await asyncio.to_thread(panels.check_servers, PANEL_PASSWORD)
+    ups = await asyncio.to_thread(panels.check_servers, None)
     now_ms = int(now_mm().timestamp() * 1000)
     changed = False
     for server, up in ups.items():

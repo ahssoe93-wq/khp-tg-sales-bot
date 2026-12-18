@@ -1143,10 +1143,16 @@ def detect_months(text):
     # loop fix — a bare "3" used to return None, so the bot kept
     # re-asking "ဘယ်နှစ်လယူမလဲ" forever). Only when the WHOLE
     # message is the digit, so "3 ယောက်" etc. cannot false-fire.
-    if t in ("1", "2", "3"):
+    if t in ("1", "2", "3", "4", "5", "6"):
         return int(t)
-    if t in ("၁", "၂", "၃"):
-        return {"၁": 1, "၂": 2, "၃": 3}[t]
+    if t in ("၁", "၂", "၃", "၄", "၅", "၆"):
+        return {"၁": 1, "၂": 2, "၃": 3, "၄": 4, "၅": 5, "၆": 6}[t]
+    # v1.4.0: 4/5/6-month plans.
+    for n, pat in ((6, r"[၆6]\s*လ|ခြောက်\s*လ|\b6\s*(months?|mo)\b|\bsix\s+months?\b"),
+                   (5, r"[၅5]\s*လ|ငါး\s*လ|\b5\s*(months?|mo)\b|\bfive\s+months?\b"),
+                   (4, r"[၄4]\s*လ|လေး\s*လ|\b4\s*(months?|mo)\b|\bfour\s+months?\b")):
+        if re.search(pat, t, re.I):
+            return n
     if (re.search(r"[၃3]\s*လ", t)
             or re.search("\u101e\u102f\u1036\u1038" r"(?!လို့)\s*လ", t)
             or re.search(r"\b3\s*(months?|mo)\b", t, re.I)
@@ -2080,7 +2086,7 @@ def thank_you(form, server, months, named, old_slip=False):
                   f"({named} အထိ) ပေးထားပါတယ်နော်။")
     blocks.append(pick("တစ်ခုခုအဆင်မပြေတာရှိရင် အချိန်မရွေး ပြောပါဗျ၊ "
                        "အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်၊ လိုအပ်ရင် "
-                       "ကီးလည်း ချိန်းပေးပါ့မယ်နော်။",
+                       "ကီးလည်း ပြောင်းပေးပါ့မယ်နော်။",
                        "တစ်ခုခုအဆင်မပြေရင် အချိန်မရွေး ပြောပေးနော်၊ "
                        "အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်ဗျ။",
                        "ကီးလေး သုံးလို့ အဆင်မပြေရင် ပြောပါဗျ၊ "
@@ -2135,8 +2141,8 @@ def swap_thank_you(form, server, named):
     f = form_of(form)
     head = f"{f} ရေ၊" if f else ""
     blocks = [b for b in (head,) if b]
-    blocks.append(f"အပေါ်က {server} ကီးလေးနဲ့ ချိန်းပေးလိုက်ပါပြီ "
-                  f"({named} အထိ) — အရင် ကီးလေးကို ပိတ်လိုက်ပါပြီနော်။")
+    blocks.append(f"အပေါ်က {server} ကီးလေးနဲ့ ပြောင်းပေးလိုက်ပါပြီ "
+                  f"({named} အထိ) — အရင် ကီးလေးအစား ဒီကီးလေးပဲ သုံးပေးပါနော်။")
     blocks.append(pick("တစ်ခုခုအဆင်မပြေတာရှိရင် အချိန်မရွေး ပြောပါဗျ၊ "
                        "အဆင်ပြေအောင် လုပ်ပေးပါ့မယ်။",
                        "တစ်ခုခုအဆင်မပြေရင် ပြောပေးနော်၊ "

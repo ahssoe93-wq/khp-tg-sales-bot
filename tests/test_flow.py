@@ -258,9 +258,13 @@ class TestStartTrialCopy(FlowTestCase):
         self.assertIn(
             '<a href="https://t.me/SSH_and_Injectors/3">'
             "ဒီ Video လေး</a>", text)
-        self.assertIn("၃ ရက်၊ 200GB", text)
-        self.assertIn("ကျန်တဲ့ဆာဗာလေးတွေ", text)
-        self.assertIn("ဝယ်ယူချင်ရင်တော့ အောက်က Menu", text)
+        self.assertIn("၃ ရက် စမ်းသုံးနိုင်ပါတယ်", text)
+        self.assertIn("SG တစ်ခုတည်းကိုပဲ အစွဲမထားစေချင်ပါဘူးနော်", text)
+        self.assertIn("(၃) ခုစလုံးကို စမ်းကြည့်ပါ", text)
+        self.assertIn("Key ဝယ်မယ် ခလုတ်ကို", text)
+        # v1.4.0 trial head: full price list incl. 4/5/6 months.
+        self.assertIn(handlers.TRIAL_HEAD, text)
+        self.assertIn("➡️ ၆ လ = ၁၈,၀၀၀ ကျပ်", text)
 
     def test_trial_custom_closing_keeps_short_paste_line(self):
         # Server-down caller: custom closing must NOT get the
@@ -279,7 +283,7 @@ class TestStartTrialCopy(FlowTestCase):
         self.assertIn(handlers.PASTE_LINE, text)
         self.assertIn("ဆာဗာ ပြင်ပြီးတာနဲ့", text)
         self.assertNotIn(handlers.TRIAL_CLOSING, text)
-        self.assertNotIn("ဝယ်ယူချင်ရင်တော့", text)
+        self.assertNotIn("Key ဝယ်မယ် ခလုတ်ကို", text)
 
 
 class TestIssueOnePass(FlowTestCase):
@@ -330,7 +334,7 @@ class TestIssueOnePass(FlowTestCase):
                                return_value=fresh_ocr):
             self._photo(SLIP)
         self.assertIn("verified_slip", self._customer())
-        self.assertTrue(any("Server လေး" in t
+        self.assertTrue(any("ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ" in t
                             for t in self._edited_texts()))
         self._callback("buy:s:JP")
         key_texts = [t for _c, t, _k in self.bot.sent if "<pre>" in t]
@@ -758,11 +762,11 @@ class TestCheckingBreakoutV12(FlowTestCase):
             self._photo(SLIP)
         self.assertTrue(self._customer().get("checking_slip"))
         q = self._callback("menu:buy")
-        self.assertTrue(any("Server လေး" in t for t, _k in q.edited))
+        self.assertTrue(any("ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ" in t for t, _k in q.edited))
         self._callback("buy:s:SG")
         self._callback("buy:m:3")
         q = self._callback("name:use")
-        self.assertTrue(any("Slip ပုံလေး ပို့ပေးပါဗျ" in t for t, _k in q.edited))
+        self.assertTrue(any("Slip ပုံလေး ပို့ပေးပါခင်ဗျ" in t for t, _k in q.edited))
         self.assertTrue(self._customer().get("awaiting_slip"))
         self.assertEqual(len(self.st["pending_slips"]), 1)
 
@@ -1081,7 +1085,7 @@ class TestVersionCommandV1212(FlowTestCase):
         self._run_version(FakeUser(uid=OWNER_ID, first_name="Owner"))
         self.assertEqual(len(self.bot.sent), 1)
         reply = self.bot.sent[0][1]
-        self.assertIn("v1.3.0", reply)
+        self.assertIn("v1.4.0", reply)
         self.assertIn("seed txns: 148", reply)
         self.assertIn("runtime txns: 124", reply)
         self.assertIn("state ထဲ ထုတ်ပြီးသား ကီး: 0", reply)
@@ -1384,7 +1388,7 @@ class TestBotStyleV130(FlowTestCase):
 
     def test_buy_flow_server_months_name_payment(self):
         q = self._callback("menu:buy")
-        self.assertIn("Server လေး", q.edited[-1][0])
+        self.assertIn("ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ", q.edited[-1][0])
         q = self._callback("buy:s:JP")
         self.assertIn("သက်တမ်း", q.edited[-1][0])
         q = self._callback("buy:m:2")
@@ -1398,13 +1402,13 @@ class TestBotStyleV130(FlowTestCase):
         self.assertIn("7,000 ကျပ်", last)
         self.assertIn("KPay", last)
         self.assertIn("Wave", last)
-        self.assertIn("Slip ပုံလေး ပို့ပေးပါဗျ", last)
+        self.assertIn("Slip ပုံလေး ပို့ပေးပါခင်ဗျ", last)
 
     def test_buy_back_and_cancel(self):
         self._callback("menu:buy")
         self._callback("buy:s:SG")
         q = self._callback("buy:back:server")
-        self.assertIn("Server လေး", q.edited[-1][0])
+        self.assertIn("ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ", q.edited[-1][0])
         self._callback("buy:s:TH")
         self._callback("buy:m:1")
         q = self._callback("buy:back:months")
@@ -1431,7 +1435,7 @@ class TestBotStyleV130(FlowTestCase):
         q = self._callback("buy:m:3")
         # Renew skips the name step, straight to payment.
         self.assertIn("သက်တမ်းတိုး", q.edited[-1][0])
-        self.assertIn("Slip ပုံလေး ပို့ပေးပါဗျ", q.edited[-1][0])
+        self.assertIn("Slip ပုံလေး ပို့ပေးပါခင်ဗျ", q.edited[-1][0])
         self.assertTrue(self._customer().get("awaiting_slip"))
         self.assertEqual(self._customer().get("server"), "SG")
 
@@ -1519,3 +1523,87 @@ class TestBotStyleV130(FlowTestCase):
         self._text("မင်္ဂလာပါ")
         self.assertEqual(self._owner_texts(), [])
         self.assertIn("Menu လေးကနေ", self._customer_texts()[-1])
+
+
+class TestV140Batch(FlowTestCase):
+    """v1.4.0 collecting batch 1-10 (user 2026-12-19)."""
+
+    def test_buy_prompt_and_months_step(self):
+        q = self._callback("menu:buy")
+        text = q.edited[-1][0]
+        self.assertIn("🛒 ဟုတ်ကဲ့ _ SG JP TH ဆာဗာ ၃ ခုထဲက", text)
+        self.assertIn("ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ။", text)
+        self.assertIn("ခလုတ်လေးကိုနှိပ်ပြီး ရွေးပေးနော်။", text)
+        q = self._callback("buy:s:TH")
+        text, kwargs = q.edited[-1]
+        self.assertIn("Server: TH 🇹🇭", text)
+        self.assertIn("ဘယ်နှစ်လယူမလဲဗျ\nသက်တမ်းလေးရွေးပေးပါနော် 👇",
+                      text)
+        self.assertNotIn("💰 ဈေးနှုန်း", text)
+        labels = [b.text for row in
+                  kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn("၄ လ 2000GB — ၁၃,၀၀၀ ကျပ်", labels)
+        self.assertIn("၅ လ 2500GB — ၁၆,၀၀၀ ကျပ်", labels)
+        self.assertIn("၆ လ 3000GB — ၁၈,၀၀၀ ကျပ်", labels)
+        self.assertFalse(any("🇹🇭" in lb for lb in labels))
+
+    def test_payment_text_and_back_button(self):
+        self._callback("menu:buy")
+        self._callback("buy:s:TH")
+        self._callback("buy:m:3")
+        q = self._callback("name:use")
+        text, kwargs = q.edited[-1]
+        self.assertIn("🧾 TH — 3 လ — 10,000 ကျပ်", text)
+        self.assertIn("💳 KPay — 09763423467 \n     (U Aung Hein Soe)",
+                      text)
+        self.assertIn("💳 Wave — 09668560403", text)
+        self.assertIn("(Than Zaw Oo)", text)
+        self.assertIn('Note မှာ "Payment" လို့ပဲ', text)
+        self.assertIn("မိတ်ဆွေနာမည် နဲ့ အဝယ်ကီးလေး", text)
+        self.assertIn("ချက်ချင်းထုတ်ပေးပါမယ်နော်။", text)
+        datas = [b.callback_data for row in
+                 kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn("buy:back:months", datas)
+        # Back returns to the months step.
+        q = self._callback("buy:back:months")
+        self.assertIn("ဘယ်နှစ်လယူမလဲဗျ", q.edited[-1][0])
+
+    def test_prices_menu_lists_all_plans(self):
+        q = self._callback("menu:prices")
+        text = q.edited[-1][0]
+        for line in ("၄ လ 2000GB — ၁၃,၀၀၀ ကျပ်",
+                     "၅ လ 2500GB — ၁၆,၀၀၀ ကျပ်",
+                     "၆ လ 3000GB — ၁၈,၀၀၀ ကျပ်"):
+            self.assertIn(line, text)
+
+    def test_change_list_dedupes_and_hides_expired(self):
+        now_ms = int(now_mm().timestamp() * 1000)
+        future = now_ms + 30 * 86400 * 1000
+        self.st["issued_keys"] = [
+            {"tag": "A__1_1_2027", "server": "SG",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 3000, "gb": 400},
+            {"tag": "A__1_1_2027", "server": "SG",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 2000, "gb": 400},
+            {"tag": "A__1_1_2027", "server": "SG",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 1000, "gb": 400},
+            {"tag": "B__1_1_2027", "server": "TH",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 500, "gb": 400},
+            {"tag": "Old__1_1_2026", "server": "JP",
+             "buyer_user_id": self.user.id,
+             "expiry_ms": now_ms - 1000,
+             "issued_ms": now_ms - 9000, "gb": 400},
+        ]
+        asyncio.run(handlers.cmd_change(self._update("/change"),
+                                        self.ctx))
+        _chat, text, kwargs = self.bot.sent[-1]
+        self.assertIn("ပြောင်းပေးရမလဲ", text)
+        labels = [b.text for row in
+                  kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(labels.count("A__1_1_2027 (SG)"), 1)
+        self.assertIn("B__1_1_2027 (TH)", labels)
+        self.assertFalse(any("Old__" in lb for lb in labels))
+        self.assertIn("❌ မပြောင်းတော့ဘူး", labels)

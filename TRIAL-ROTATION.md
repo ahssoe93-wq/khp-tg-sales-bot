@@ -40,10 +40,15 @@ Helper: `H=~/workspace/custom-connectors/custom.khp-panel-api/bin/khp_panel_api.
    in chat/logs/reports.
 4. **Verify each key** in `clients <id>`: name
    `SaleBotTrial<CODE>__<D_M_YYYY>`, status active, expiry = end of the
-   expiry date. Test-connect if the rig works; VM Shadowsocks test-connect
-   was broken 2026-12-10 (sandbox egress) — if it still fails, verify via
-   Panel record + share host/port and report test-connect as unverified,
-   never claim MATCH.
+   expiry date. Then test-connect each key with the Panel's own
+   panel-side probe (Key Doctor, ssprobe since v6.2.66):
+   `python3 $H diagnose <id> SaleBotTrial<CODE>__<D_M_YYYY>` — the
+   `test_connect` check must be `ok: true` with latency/exit IP.
+   The VM Shadowsocks rig is broken (2026-12-10, sandbox egress), so
+   never use it for this and never claim MATCH from it; the diagnose
+   probe is the test-connect. If diagnose itself fails, verify via
+   Panel record + share host/port and report test-connect as
+   unverified.
 5. **Wire into the bot.** Replace `TRIAL_LINKS` in `bot/config.py`
    (SG/JP/TH) with the three new links. The `/trial` gate
    (`_trial_links_current`) opens only when every link's host matches the

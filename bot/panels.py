@@ -1,490 +1,286 @@
-"""Panel clients for the KHP Telegram sales bot.
+"""Family Panel API client (v1.4.0, user order 2026-12-19).
 
-3X-UI (SG PRE6S, JP PRE2J) and Marzban (TH TH157-OUTLINE). Ported from
-~/workspace/tools/telegram/tg_sales.py — same API calls, same lessons:
-- Marzban: PUT an explicit password right after creating (auto-generated
-  passwords are NOT applied to the running core).
-- 3X-UI: totalGB in BYTES, uuid empty; expiry = named date +1 day 00:00 MM.
-- Usage: MAX across inbounds, never sum; /clients/get returns
-  {"client": {...}, "inboundIds": [...], "usedTraffic": N}.
-- Test-connect every key before sending; on test-fail DELETE + RECREATE.
+The Sale Bot no longer touches native Marzban/3X-UI panels.
+Buy / renew / change / delete / status / health all go through
+the KHP Family Panel key APIs, so Panel rules apply: sales are
+counted in the Panel sales list (channel tg, actual price),
+credit counts only when paid, a server change is a Panel move
+(same expiry, remaining GB, never a sale).
+
+Bot and Panel run on the same VPS (sg1): the API is called on
+localhost (gunicorn 127.0.0.1:5000), so domain/DNS state never
+matters. The api_token is read read-only from the Panel DB meta
+table at call time (rotation auto-follows) and is never logged.
+PANEL_API_BASE / PANEL_API_TOKEN / PANEL_DB_PATH env overrides
+exist for tests and local runs.
 """
-import base64
+import datetime
 import json
-import re
-import subprocess
-import time
+import os
+import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from .config import GB, PANELS
-from .sales_core import MM, random_password
-from . import testkey
+from .config import GB, PANEL_SERVER_IDS, PANELS
+
+PANEL_API_BASE = os.environ.get("PANEL_API_BASE",
+                                "http://127.0.0.1:5000")
+PANEL_DB_PATH = os.environ.get("PANEL_DB_PATH",
+                               "/opt/khp-panel/khp_panel.db")
 
 
-def sanitize_tag(tag):
-    """Last line of defence before a tag reaches a panel (v1.2, user
-    2026-12-03 04:45): a Marzban/3X-UI client name may only contain
-    ASCII letters, digits and underscores — anything else (spaces,
-    emoji) is stripped here, so a display name can never 422 a
-    create. The double underscore in 'Name__D_M_YYYY' is preserved
-    (only disallowed characters are removed, never collapsed)."""
-    return re.sub(r"[^0-9A-Za-z_]", "", tag or "") or "Customer"
+class PanelApiError(Exception):
+    pass
 
 
-def curl(args, cookie=None):
-    cmd = ["curl", "-sk", "--max-time", "20", "--connect-timeout", "5"]
-    if cookie:
-        cmd += ["-b", cookie, "-c", cookie]
-    cmd += args
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    return r.stdout
-
-
-class Marzban:
-    def __init__(self, server, password):
-        self.cfg = PANELS[server]
-        self.server = server
-        self.base = self.cfg["base"].rstrip("/")
-        self.pw = password
-        self.token = None
-
-    def login(self):
-        data = urllib.parse.urlencode(
-            {"username": "kohein", "password": self.pw}).encode()
-        with urllib.request.urlopen(
-                urllib.request.Request(self.base + "/api/admin/token",
-                                       data=data), timeout=20) as resp:
-            self.token = json.load(resp)["access_token"]
-        return True
-
-    def _req(self, method, path, payload=None):
-        if not self.token:
-            self.login()
-        hdr = {"Authorization": "Bearer " + self.token,
-               "Content-Type": "application/json"}
-        body = json.dumps(payload).encode() if payload is not None else None
-        req = urllib.request.Request(self.base + path, data=body,
-                                     headers=hdr, method=method)
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.load(resp)
-
-    def get_user(self, username):
-        try:
-            return self._req("GET", "/api/user/" +
-                             urllib.parse.quote(username))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise
-
-    def list_users(self):
-        return self._req("GET", "/api/users")
-
-    def find_by_prefix(self, prefix):
-        try:
-            users = self.list_users().get("users", [])
-        except Exception:
-            return []
-        return [u for u in users
-                if u.get("username", "").lower().startswith(
-                    prefix.lower())]
-
-    def create_user(self, username, password, expire_sec, data_limit):
-        payload = {"username": username,
-                   "proxies": {"shadowsocks": {"password": password}},
-                   "inbounds": {"shadowsocks": ["Shadowsocks TCP"]},
-                   "expire": expire_sec, "data_limit": data_limit,
-                   "status": "active"}
-        created = self._req("POST", "/api/user", payload)
-        # Marzban lesson: PUT the explicit password right after creating.
-        self._req("PUT", "/api/user/" + urllib.parse.quote(username),
-                  {"proxies": {"shadowsocks": {"password": password}},
-                   "status": "active"})
-        return self.get_user(username)
-
-    def delete_user(self, username):
-        try:
-            self._req("DELETE", "/api/user/" + urllib.parse.quote(username))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return False
-            raise
-        return self.get_user(username) is None
-
-    def set_status(self, username, status):
-        """status: 'active' | 'disabled'."""
-        return self._req("PUT", "/api/user/" + urllib.parse.quote(username),
-                         {"status": status})
-
-
-class Xui:
-    def __init__(self, server, password):
-        self.cfg = PANELS[server]
-        self.server = server
-        self.base = self.cfg["base"] + self.cfg["path"]
-        self.pw = password
-        self.csrf = None
-        self.cookie = f"/tmp/khp_bot_xui_{server.lower()}.txt"
-
-    def login(self):
-        curl([f"{self.base}/"], self.cookie)
-        out = curl([f"{self.base}/csrf-token"], self.cookie)
-        self.csrf = json.loads(out).get("obj", "")
-        if not self.csrf:
-            raise RuntimeError(f"{self.server} panel: no CSRF token")
-        r = subprocess.run(
-            ["curl", "-sk", "--max-time", "20", "--connect-timeout", "5",
-             "-b", self.cookie, "-c", self.cookie,
-             "-X", "POST", f"{self.base}/login",
-             "-H", f"X-CSRF-Token: {self.csrf}",
-             "--data-urlencode", "username=kohein",
-             "--data-urlencode", f"password={self.pw}"],
-            capture_output=True, text=True)
-        if not json.loads(r.stdout).get("success", False):
-            raise RuntimeError(f"{self.server} panel login failed")
-        return True
-
-    def api(self, path, data=None):
-        headers = [f"X-CSRF-Token: {self.csrf}"] if self.csrf else []
-        cmd = [f"{self.base}{path}"]
-        if data is not None:
-            cmd += ["-H", "Content-Type: application/json", "-d", data]
-        for h in headers:
-            cmd += ["-H", h]
-        out = curl(cmd, self.cookie)
-        try:
-            return json.loads(out)
-        except Exception:
-            return {"success": False, "raw": out[:300]}
-
-    def get_client(self, email):
-        return self.api(f"/panel/api/clients/get/"
-                        f"{urllib.parse.quote(email)}")
-
-    def add_client(self, email, total_gb, expiry_ms):
-        payload = json.dumps({
-            "client": {"email": email, "totalGB": total_gb,
-                       "expiryTime": expiry_ms, "enable": True},
-            "inboundIds": [1]})
-        return self.api("/panel/api/clients/add", data=payload)
-
-    def del_client(self, email):
-        return self.api(f"/panel/api/clients/del/"
-                        f"{urllib.parse.quote(email)}")
-
-    def get_inbound(self, inbound_id=1):
-        res = self.api(f"/panel/api/inbounds/get/{inbound_id}")
-        return res.get("obj", {})
-
-    def find_in_inbound(self, email):
-        obj = self.get_inbound(1)
-        settings = obj.get("settings", {})
-        if isinstance(settings, str):
-            settings = json.loads(settings)
-        for c in settings.get("clients", []):
-            if c.get("email") == email:
-                return c, obj.get("remark", "Outline")
-        return None, obj.get("remark", "Outline")
-
-    def find_by_prefix(self, prefix):
-        obj = self.get_inbound(1)
-        settings = obj.get("settings", {})
-        if isinstance(settings, str):
-            settings = json.loads(settings)
-        return [c for c in settings.get("clients", [])
-                if c.get("email", "").lower().startswith(
-                    prefix.lower())]
-
-    def set_enable(self, email, enable):
-        """Enable/disable a client (update call, id as STRING)."""
-        res = self.get_client(email)
-        client = (res.get("obj") or {}).get("client")
-        if not client:
-            return False
-        client = dict(client)
-        client["id"] = str(client["id"])
-        client["enable"] = bool(enable)
-        out = self.api(f"/panel/api/clients/update/"
-                       f"{urllib.parse.quote(email)}",
-                       data=json.dumps(client))
-        return bool(out.get("success"))
-
-
-def panel_for(server, pw):
-    return Marzban(server, pw) if PANELS[server]["kind"] == "marzban" \
-        else Xui(server, pw)
-
-
-def build_marzban_link(method, password, server, tag):
-    cfg = PANELS[server]
-    raw = base64.b64encode(f"{method}:{password}".encode()).decode()
-    raw = raw.rstrip("=")
-    return (f"ss://{raw}@{cfg['host']}:{cfg['port']}"
-            f"#{cfg['prefix']}-{tag}")
-
-
-def build_xui_link(method, password, server, tag, total_gb, expiry_ms):
-    cfg = PANELS[server]
-    raw = base64.b64encode(f"{method}:{password}".encode()).decode()
-    raw = raw.rstrip("=")
-    remaining = max(0, expiry_ms - int(time.time() * 1000))
-    days = remaining // 86400000
-    hours = (remaining % 86400000) // 3600000
-    gb = total_gb / GB
-    frag = (f"Outline-{tag}-{gb:.2f}GB📊-{days}D,{hours}H⏳")
-    frag_enc = urllib.parse.quote(frag, safe="")
-    return (f"ss://{raw}@{cfg['share_host']}:{cfg['share_port']}"
-            f"?type=tcp#{frag_enc}")
-
-
-def tag_exists(server, tag, pw):
-    """True if a client with this tag already exists on the server."""
+def _token():
+    tok = os.environ.get("PANEL_API_TOKEN") or ""
+    if tok:
+        return tok
     try:
-        p = panel_for(server, pw)
-        p.login()
-        if PANELS[server]["kind"] == "marzban":
-            return p.get_user(tag) is not None
-        res = p.get_client(tag)
-        return bool(res.get("obj"))
-    except Exception:
-        return False
-
-
-def unique_tag(server, base_tag, pw):
-    """Append 2/3/... if the tag already exists on that server."""
-    tag = base_tag
-    n = 2
-    while tag_exists(server, tag, pw):
-        tag = f"{base_tag}{n}"
-        n += 1
-        if n > 9:
-            break
-    return tag
-
-
-def create_on_server(server, tag, total_gb, marz_exp, xui_exp, pw):
-    """Create the key on the panel. Returns (ok, link, error)."""
-    tag = sanitize_tag(tag)
-    cfg = PANELS[server]
-    try:
-        p = panel_for(server, pw)
-        p.login()
-        if cfg["kind"] == "marzban":
-            user_pw = random_password()
-            got = p.create_user(tag, user_pw, marz_exp, total_gb)
-            if not got or got.get("status") != "active":
-                return False, None, f"marzban create/verify failed: {got}"
-            method = got.get("proxies", {}).get("shadowsocks", {}).get(
-                "method", "chacha20-ietf-poly1305")
-            link = build_marzban_link(method, user_pw, server, tag)
-            return True, link, None
-        res = p.add_client(tag, total_gb, xui_exp)
-        if not res.get("success"):
-            return False, None, f"xui add failed: {res}"
-        found, _remark = p.find_in_inbound(tag)
-        if not found or not found.get("password"):
-            return False, None, "xui verify: client not in inbound"
-        method = found.get("method", "chacha20-ietf-poly1305")
-        link = build_xui_link(method, found["password"], server, tag,
-                              found.get("totalGB", total_gb),
-                              found.get("expiryTime", xui_exp))
-        return True, link, None
+        db = sqlite3.connect("file:%s?mode=ro" % PANEL_DB_PATH,
+                             uri=True, timeout=5)
+        try:
+            row = db.execute(
+                "SELECT value FROM meta WHERE key='api_token'"
+            ).fetchone()
+        finally:
+            db.close()
     except Exception as exc:  # noqa: BLE001
-        return False, None, f"{server} create error: {exc}"
+        raise PanelApiError("panel token unreadable: %s" % exc)
+    if not row or not row[0]:
+        raise PanelApiError("panel api_token missing")
+    return row[0]
 
 
-def delete_on_server(server, tag, pw):
-    """Delete the key; returns True if gone afterwards."""
+def _call(method, path, payload=None, timeout=60):
+    data = json.dumps(payload).encode() if payload is not None \
+        else None
+    req = urllib.request.Request(PANEL_API_BASE + path, data=data,
+                                 method=method)
+    req.add_header("Authorization", "Bearer " + _token())
+    if payload is not None:
+        req.add_header("Content-Type", "application/json")
     try:
-        p = panel_for(server, pw)
-        p.login()
-        if PANELS[server]["kind"] == "marzban":
-            return p.delete_user(tag)
-        p.del_client(tag)
-        res = p.get_client(tag)
-        return not res.get("obj")
-    except Exception:
-        return False
-
-
-def test_key(link, expected_ip):
-    """Test one ss:// link through a temp sslocal. Returns (ok, ip)."""
-    return testkey.test_key(link, expected_ip)
-
-
-def recover_link(server, tag, pw):
-    """Rebuild the ss:// link from the panel record for a tag that
-    already exists there. A create call can FAIL even though the key
-    landed (v1.2.15, Dec 4 01:00 Khwar Gyi: the Marzban POST timed
-    out but the user existed on TH-XI — the loop verified it on the
-    panel, test-connected and sent it instead of failing). Returns
-    the link, or None when the tag is not on the panel. Never
-    raises: a failed lookup is just "not landed"."""
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        raise PanelApiError("panel %s %s -> HTTP %s: %s"
+                            % (method, path, exc.code, body[:200]))
+    except Exception as exc:  # noqa: BLE001
+        raise PanelApiError("panel %s %s failed: %s"
+                            % (method, path, exc))
     try:
-        p = panel_for(server, pw)
-        p.login()
-        if PANELS[server]["kind"] == "marzban":
-            u = p.get_user(tag)
-            if not u:
-                return None
-            proxies = (u.get("proxies") or {}).get("shadowsocks") or {}
-            password = proxies.get("password")
-            if not password:
-                return None
-            method = proxies.get("method", "chacha20-ietf-poly1305")
-            return build_marzban_link(method, password, server, tag)
-        found, _remark = p.find_in_inbound(tag)
-        if not found or not found.get("password"):
-            return None
-        return build_xui_link(
-            found.get("method", "chacha20-ietf-poly1305"),
-            found["password"], server, tag,
-            found.get("totalGB") or 0, found.get("expiryTime") or 0)
-    except Exception:
-        return None
+        out = json.loads(body)
+    except ValueError:
+        raise PanelApiError("panel %s %s: non-JSON reply"
+                            % (method, path))
+    if isinstance(out, dict) and out.get("ok") is False:
+        raise PanelApiError("panel %s %s: %s"
+                            % (method, path,
+                               out.get("error") or "not ok"))
+    return out
 
 
-def issue_key(plan, pw, dry_run=False):
-    """Create + test-connect a key. On test-fail: DELETE + RECREATE once
-    with a fresh password (a re-PUT does NOT fix a failed push).
-    Returns (ok, link, error). In dry-run mode nothing is created."""
-    server = plan["server"]
-    tag = sanitize_tag(plan["tag"])
-    if dry_run:
-        return True, f"<key link for {tag}>", None
-    tag = unique_tag(server, tag, pw)
-    plan["tag"] = tag
-    for attempt in (1, 2):
-        ok, link, err = create_on_server(
-            server, tag, plan["total_gb"], plan["marzban_expire"],
-            plan["xui_expiry_ms"], pw)
-        if not ok:
-            # A failed create may still have landed (timeout after
-            # the panel wrote the user) — check the panel before
-            # failing, or a retry would create a DUPLICATE key.
-            link = recover_link(server, tag, pw)
-            if not link:
-                return False, None, err
-        ok_test, ip = test_key(link, PANELS[server]["exit_ip"])
-        if ok_test:
-            return True, link, None
-        delete_on_server(server, tag, pw)
-    # Both attempts failed: surface the NAMED reason when the test
-    # could not run at all (v1.2.1: missing sslocal), so the owner
-    # alert says what is actually wrong instead of the generic line.
-    return False, None, (testkey.LAST_ERROR
-                         or "test-connect failed twice after recreate")
+def _sid(server):
+    return PANEL_SERVER_IDS[server]
 
 
-def find_customer_key(base_name, pw):
-    """Find a customer's existing key on the 3 sales servers.
-    Returns (server, tag, expire_sec_or_ms, total_gb, used_bytes) or None.
-    Prefers the state-recorded key (caller checks that first)."""
-    for server in ("SG", "TH", "JP"):
-        try:
-            p = panel_for(server, pw)
-            p.login()
-            if PANELS[server]["kind"] == "marzban":
-                for u in p.find_by_prefix(base_name):
-                    return (server, u["username"], u.get("expire"),
-                            u.get("data_limit"), u.get("used_traffic", 0))
-            else:
-                for c in p.find_by_prefix(base_name):
-                    got = p.get_client(c["email"])
-                    used = 0
-                    try:
-                        used = got["obj"]["client"].get("usedTraffic", 0)
-                    except Exception:
-                        pass
-                    return (server, c["email"], c.get("expiryTime"),
-                            c.get("totalGB"), used)
-        except Exception:
-            continue
+def _q(name):
+    return urllib.parse.quote(name, safe="")
+
+
+def clients(server):
+    out = _call("GET", "/api/server/%d/clients" % _sid(server))
+    return out.get("clients") or []
+
+
+def find_client(server, tag):
+    for c in clients(server):
+        if c.get("name") == tag:
+            return c
     return None
 
 
-def get_key_status(server, tag, pw):
-    """Live status of one key: (expire_ms, total_gb, used_bytes) or None.
-    expire_ms is a Unix-ms timestamp on both panel kinds."""
-    import datetime
+def diagnose(server, tag):
+    """Panel-side test-connect probe (Key Doctor ssprobe)."""
+    return _call("POST", "/api/server/%d/clients/%s/diagnose"
+                 % (_sid(server), _q(tag)), {})
+
+
+def _test_connect_ok(server, tag):
+    """(ok, detail) from the Panel diagnose test_connect check."""
     try:
-        p = panel_for(server, pw)
-        p.login()
-        if PANELS[server]["kind"] == "marzban":
-            u = p.get_user(tag)
-            if not u:
-                return None
-            return (int(u.get("expire", 0)) * 1000,
-                    u.get("data_limit") or 0,
-                    u.get("used_traffic") or 0)
-        res = p.get_client(tag)
-        obj = res.get("obj") or {}
-        client = obj.get("client") or {}
-        if not client:
-            return None
-        return (client.get("expiryTime") or 0,
-                client.get("totalGB") or 0,
-                obj.get("usedTraffic") or 0)
-    except Exception:
-        return None
+        out = diagnose(server, tag)
+    except PanelApiError as exc:
+        return False, str(exc)
+    for chk in out.get("checks") or []:
+        if chk.get("key") == "test_connect":
+            return bool(chk.get("ok")), chk.get("detail") or ""
+    return False, "diagnose gave no test_connect check"
 
 
-def swap_key(customer, target_server, pw, dry_run=False, old=None):
-    """Swap: DELETE the old key FIRST, then issue the new one on the
-    target server with the SAME tag/expiry and remaining GB
-    (old GB minus already-used GB). Returns (ok, link, named, error).
-    `old` may be a find_customer_key() tuple to skip the lookup."""
-    import datetime
-    if old is None:
-        from .sales_core import clean_tag_name
-        old = find_customer_key(clean_tag_name(customer["name"]), pw)
+def _named_from_iso(iso):
+    try:
+        d = datetime.date.fromisoformat(str(iso)[:10])
+        return "%d_%d_%d" % (d.day, d.month, d.year)
+    except ValueError:
+        return str(iso or "")
+
+
+def issue_key(plan, pw=None, dry_run=False):
+    """Create a bought/renew/credit key via Panel add-key.
+
+    plan: sales_core.plan_key dict (+ credit/dont_count flags).
+    On success plan is updated in place with the Panel name,
+    expiry and limit. The key is test-connected through the
+    Panel diagnose probe before it may be sent; a failed probe
+    deletes the created key again so an owner /ok retry can
+    never double-issue or double-count the sale.
+    Returns (ok, link, err)."""
     if dry_run:
-        return True, "<swapped key link>", "25_12_2026", None
-    if not old:
-        return False, None, None, ("old key not found on SG/TH/JP — "
-                                   "needs operator")
-    old_server, old_tag, old_exp, old_gb, used = old
-    if old_server == target_server:
-        # Same server: delete + recreate with the same tag.
-        pass
-    remaining = max(1 * GB, (old_gb or 0) - (used or 0))
-    if PANELS[old_server]["kind"] == "marzban":
-        named = datetime.datetime.fromtimestamp(
-            old_exp, MM).strftime("%d_%m_%Y")
-        marz_exp, xui_exp = old_exp, int(
-            (datetime.datetime.fromtimestamp(old_exp, MM)
-             + datetime.timedelta(days=1)).replace(
-                 hour=0, minute=0, second=0, microsecond=0).timestamp()
-            * 1000)
-    else:
-        named = datetime.datetime.fromtimestamp(
-            old_exp / 1000, MM).strftime("%d_%m_%Y")
-        xui_exp = old_exp
-        marz_exp = int(
-            datetime.datetime.fromtimestamp(old_exp / 1000, MM).replace(
-                hour=23, minute=59, second=0, microsecond=0).timestamp())
-    if not delete_on_server(old_server, old_tag, pw):
-        return False, None, None, f"could not delete old key {old_tag}"
-    plan = {"tag": old_tag, "server": target_server,
-            "total_gb": remaining, "marzban_expire": marz_exp,
-            "xui_expiry_ms": xui_exp, "named": named,
-            "months": 0, "price": 0}
-    ok, link, err = issue_key(plan, pw, dry_run)
-    if not ok:
-        return False, None, None, err
-    return True, link, named, None
-
-
-def check_servers(pw):
-    """Panel login health for SG/TH/JP. Returns {server: bool}."""
-    out = {}
-    for server in ("SG", "TH", "JP"):
+        return True, "<key dry-run %s>" % plan.get("tag"), None
+    server = plan["server"]
+    months = int(plan["months"])
+    gb = int(plan["total_gb"] // GB)
+    payload = {
+        "name": plan.get("base_name")
+                or str(plan.get("tag", "")).split("__")[0],
+        "months": months,
+        "gb": gb,
+        "actual_price": int(plan["price"]),
+        "channel": "tg",
+        "credit": bool(plan.get("credit")),
+        "dont_count": bool(plan.get("dont_count")),
+    }
+    try:
+        out = _call("POST", "/api/server/%d/add-key" % _sid(server),
+                    payload)
+    except PanelApiError as exc:
+        return False, None, str(exc)
+    name = out.get("name")
+    link = out.get("link")
+    if not name or not link:
+        return False, None, "panel add-key reply missing name/link"
+    # Mis-price guard: never ship a sale the Panel recorded at a
+    # different price/GB than the customer paid for.
+    if int(out.get("price_ks") or 0) != int(plan["price"]) \
+            or int(out.get("gb") or 0) != gb:
         try:
-            p = panel_for(server, pw)
-            p.login()
-            out[server] = True
-        except Exception:
-            out[server] = False
-    return out
+            delete_on_server(server, name)
+        except Exception:  # noqa: BLE001
+            pass
+        return False, None, (
+            "panel recorded price/gb mismatch for %s "
+            "(price_ks=%s gb=%s, want %s/%s) — key deleted"
+            % (name, out.get("price_ks"), out.get("gb"),
+               plan["price"], gb))
+    ok, detail = _test_connect_ok(server, name)
+    if not ok:
+        try:
+            delete_on_server(server, name)
+        except Exception:  # noqa: BLE001
+            pass
+        return False, None, ("test-connect failed for %s: %s "
+                             "— key deleted" % (name, detail))
+    plan["tag"] = name
+    plan["named"] = _named_from_iso(out.get("expiry"))
+    if out.get("expiry_ts"):
+        plan["xui_expiry_ms"] = int(out["expiry_ts"]) * 1000
+    if out.get("limit"):
+        plan["total_gb"] = int(out["limit"])
+    return True, link, None
+
+
+def swap_key(customer, target_server, pw=None, dry_run=False,
+             old=None):
+    """Server change = Panel move-key (same expiry, remaining GB,
+    never a sale; old key keeps 24h grace per Panel rules).
+    old = (old_server, tag, ...). Returns (ok, link, new_name,
+    err); new_name may carry the Marzban GB segment."""
+    if dry_run:
+        return True, "<key dry-run>", (old or [None, ""])[1], None
+    old_server, tag = old[0], old[1]
+    try:
+        if target_server == old_server:
+            out = _call("GET", "/api/server/%d/link/%s"
+                        % (_sid(old_server), _q(tag)))
+            name, link = tag, out.get("link")
+        else:
+            out = _call(
+                "POST", "/api/server/%d/clients/%s/move"
+                % (_sid(old_server), _q(tag)),
+                {"target_server_id": _sid(target_server)})
+            name, link = out.get("name") or tag, out.get("link")
+    except PanelApiError as exc:
+        return False, None, None, str(exc)
+    if not link:
+        return False, None, None, "panel move reply missing link"
+    ok, detail = _test_connect_ok(target_server, name)
+    if not ok:
+        # The move itself succeeded in the Panel — never undo a
+        # customer key over a probe failure; escalate instead.
+        return False, None, name, (
+            "moved %s -> %s but test-connect failed: %s"
+            % (tag, target_server, detail))
+    return True, link, name, None
+
+
+def get_key_status(server, tag, pw=None):
+    """(expiry_ms, total_bytes, used_bytes) or None."""
+    try:
+        c = find_client(server, tag)
+    except PanelApiError:
+        return None
+    if not c:
+        return None
+    return (int((c.get("expiry") or 0) * 1000),
+            int(c.get("limit") or 0), int(c.get("used") or 0))
+
+
+def delete_on_server(server, tag, pw=None):
+    out = _call("POST", "/api/server/%d/delete-key" % _sid(server),
+                {"name": tag})
+    return bool(out.get("ok"))
+
+
+def set_enabled(server, tag, enable):
+    out = _call("POST", "/api/server/%d/clients/%s/toggle"
+                % (_sid(server), _q(tag)), {"enable": bool(enable)})
+    return bool(out.get("ok"))
+
+
+def check_servers(pw=None):
+    """{server: bool} — Panel API clients read per sales server
+    (a live backend fetch in the Panel, so a down native server
+    reads as DOWN here too)."""
+    ups = {}
+    for server in PANELS:
+        try:
+            clients(server)
+            ups[server] = True
+        except Exception:  # noqa: BLE001
+            ups[server] = False
+    return ups
+
+
+def find_customer_key(base_name, pw=None):
+    """Latest-expiry key named base_name__* on any sales server,
+    as (server, tag, expiry_ms, limit, used) or None."""
+    best = None
+    for server in PANELS:
+        try:
+            rows = clients(server)
+        except PanelApiError:
+            continue
+        for c in rows:
+            if str(c.get("name", "")).startswith(base_name + "__"):
+                cand = (server, c["name"],
+                        int((c.get("expiry") or 0) * 1000),
+                        int(c.get("limit") or 0),
+                        int(c.get("used") or 0))
+                if best is None or cand[2] > best[2]:
+                    best = cand
+    return best

@@ -9,7 +9,8 @@ Usage:
                                   panel logins. Exits 0 when all pass.
   python3 bot.py --check-panels   Read-only panel login check only.
 
-Secrets come from .env (BOT_TOKEN, PANEL_PASSWORD). Never commit .env.
+Secrets come from .env (BOT_TOKEN). Panel API token is read
+from the Panel DB on the same VPS — never commit it.
 """
 import argparse
 import logging
@@ -20,9 +21,9 @@ from logging.handlers import RotatingFileHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from bot import handlers, panels, state as state_mod, testkey  # noqa: E402
-from bot.config import (BOT_TOKEN, LOG_PATH, PANEL_PASSWORD,  # noqa: E402
-                        STATE_PATH, VERSION)
+from bot import handlers, panels, state as state_mod  # noqa: E402
+from bot.config import (BOT_TOKEN, LOG_PATH, STATE_PATH,  # noqa: E402
+                        VERSION)
 from bot.sales_core import _qr_payload, ocr_slip, txn_counts, used_txns  # noqa: E402
 
 
@@ -85,30 +86,21 @@ def dry_run():
         check("seed contains Kyaw Myo Lynn txn",
               "01004354071028280707" in used_txns(st))
 
-    # Read-only panel logins (no clients created).
-    if not PANEL_PASSWORD:
-        print("  SKIP panel checks (PANEL_PASSWORD not set in .env)")
-    else:
+    # Read-only Family Panel API check (v1.4.0: bot issues via
+    # Panel API on localhost; no native panels, no clients created).
+    try:
+        ups = panels.check_servers(None)
         for server in ("SG", "TH", "JP"):
-            try:
-                p = panels.panel_for(server, PANEL_PASSWORD)
-                p.login()
-                if panels.PANELS[server]["kind"] == "xui":
-                    res = p.get_client("__khp_bot_selftest__")
-                    check(f"{server} panel login + read",
-                          not (res.get("obj") or {}).get("client"))
-                else:
-                    check(f"{server} panel login + read",
-                          p.get_user("__khp_bot_selftest__") is None)
-            except Exception as exc:  # noqa: BLE001
-                check(f"{server} panel login + read", False)
-                print(f"    error: {exc}")
+            check(f"{server} Panel API clients read", ups.get(server))
+    except Exception as exc:  # noqa: BLE001
+        check("Panel API clients read", False)
+        print(f"    error: {exc}")
 
     # Issue path in dry-run (no panel calls).
     plan = {"tag": "__khp_bot_selftest__", "server": "SG",
             "total_gb": 400 * 1073741824, "marzban_expire": 0,
             "xui_expiry_ms": 0}
-    ok_issue, link, _err = panels.issue_key(plan, PANEL_PASSWORD, True)
+    ok_issue, link, _err = panels.issue_key(plan, None, True)
     check("issue_key dry-run path", ok_issue and link.startswith("<key"))
     print("RESULT:", "ALL PASS" if ok else "FAILURES — see above")
     return 0 if ok else 1
@@ -124,18 +116,12 @@ def main():
     if args.dry_run:
         return dry_run()
     if args.check_panels:
-        if not PANEL_PASSWORD:
-            print("PANEL_PASSWORD not set in .env")
-            return 2
-        ups = panels.check_servers(PANEL_PASSWORD)
+        ups = panels.check_servers(None)
         for server, up in ups.items():
             print(f"{server}: {'UP' if up else 'DOWN'}")
         return 0 if all(ups.values()) else 1
     if not BOT_TOKEN:
         print("BOT_TOKEN not set — copy .env.example to .env and fill it in.")
-        return 2
-    if not PANEL_PASSWORD:
-        print("PANEL_PASSWORD not set — copy .env.example to .env.")
         return 2
     log.info("starting KHP sales bot v%s (pid %s, state: %s)",
              VERSION, os.getpid(), STATE_PATH)
@@ -144,16 +130,9 @@ def main():
     # GEMINI_API_KEY in the VPS .env is simply never read.
     log.info("AI talk layer DISABLED (Gemini removed v1.2.12) — "
              "pure rules only")
-    # Startup self-check (v1.2.1): test-connect needs sslocal, and
-    # the VPS install leaves it in the venv bin (not on the service
-    # PATH). Log where it was found — or an ERROR when it is missing,
-    # so a silent test-connect failure is visible in the log at once.
-    _sslocal = testkey.resolve_sslocal()
-    if _sslocal:
-        log.info("test-connect sslocal: %s", _sslocal)
-    else:
-        log.error("test-connect sslocal MISSING — keys cannot be "
-                  "test-connected until sslocal is installed")
+    # v1.4.0: issuing/test-connect go through the Family Panel
+    # API on localhost — no native panels, no sslocal.
+    log.info("Panel API base: %s", panels.PANEL_API_BASE)
     app = handlers.build_app()
     app.run_polling(allowed_updates=["message", "callback_query"])
 
