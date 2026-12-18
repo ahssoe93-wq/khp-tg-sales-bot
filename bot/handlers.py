@@ -641,7 +641,8 @@ async def _do_change(update, context, st, user, customer, target_server):
     # Prefer the exact tag match over the prefix lookup.
     if not old or old[1] != tag:
         old = (key["server"], key["tag"],
-               key["expiry_ms"] if key["server"] == "JP"
+               key["expiry_ms"]
+               if PANELS[key["server"]]["kind"] == "xui"
                else int(key["expiry_ms"] / 1000),
                key["gb"] * GB, 0)
     ok, link, named, err = await asyncio.to_thread(
@@ -2271,7 +2272,7 @@ async def credit_job(context):
                 try:
                     p = panels.panel_for(e["server"], PANEL_PASSWORD)
                     p.login()
-                    if e["server"] == "JP":
+                    if PANELS[e["server"]]["kind"] == "xui":
                         p.set_enable(e["key_tag"], False)
                     else:
                         p.set_status(e["key_tag"], "disabled")

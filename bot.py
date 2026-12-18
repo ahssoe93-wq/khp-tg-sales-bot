@@ -93,7 +93,7 @@ def dry_run():
             try:
                 p = panels.panel_for(server, PANEL_PASSWORD)
                 p.login()
-                if server == "JP":
+                if panels.PANELS[server]["kind"] == "xui":
                     res = p.get_client("__khp_bot_selftest__")
                     check(f"{server} panel login + read",
                           not (res.get("obj") or {}).get("client"))
