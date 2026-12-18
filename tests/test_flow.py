@@ -250,6 +250,9 @@ class TestStartTrialCopy(FlowTestCase):
         self.assertIn(handlers.TRIAL_CLOSING, text)
         self.assertIn("COPY CODE နှိပ်ပြီး ကူးပါ", text)
         self.assertIn("Add Server ကိုနှိပ်ပြီး paste", text)
+        self.assertIn(
+            '<a href="https://t.me/SSH_and_Injectors/3">'
+            "ဒီ Video လေး</a>", text)
         self.assertIn("၃ ရက်၊ 200GB", text)
         self.assertIn("ကျန်တဲ့ဆာဗာလေးတွေ", text)
         self.assertIn("ဝယ်ယူချင်ရင်တော့ အောက်က Menu", text)
