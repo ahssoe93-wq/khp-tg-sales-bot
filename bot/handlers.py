@@ -223,6 +223,18 @@ async def _send(update, context, text, reply_markup=None, parse_mode=None):
 
 PASTE_LINE = "ကူးပြီး Outline app ထဲ paste လုပ်ပါဗျ 🙏"
 
+# Fuller closing for the /trial reply only (user 2026-12-19: the
+# short paste+buy lines needed a little more). Bought keys keep
+# the short PASTE_LINE above.
+TRIAL_CLOSING = (
+    "အပေါ်က ကီးတစ်ခုကို COPY CODE နှိပ်ပြီး ကူးပါ။\n"
+    "ပြီးရင် Outline app ထဲမှာ Add Server ကိုနှိပ်ပြီး paste "
+    "လုပ်ကာ Connect နှိပ်ပေးပါနော် 🙏\n\n"
+    "အစမ်းကီးက ဒီနေ့ကစပြီး ၃ ရက်၊ 200GB သုံးလို့ရပါတယ်ဗျ။\n"
+    "ဆာဗာတစ်ခု ချိတ်မရရင် ကျန်တဲ့ဆာဗာလေးတွေ "
+    "စမ်းကြည့်ပေးပါနော်။\n\n"
+    "ဝယ်ယူချင်ရင်တော့ အောက်က Menu လေးကနေ ရွေးပေးပါနော် 😊")
+
 
 async def _send_key(context, chat_id, link):
     """Send a key as a one-tap-copy code block plus the paste
@@ -751,9 +763,9 @@ async def _send_trial_keys(update, context, intro, closing=None,
                            reply_markup=None):
     """Today's trial keys as one-tap-copy code blocks (the same
     <pre> format as /start) — used when a paying customer is asked
-    to try the servers before a swap. `closing` overrides the
-    default swap-flavoured line (v1.2.11: a trial ASK is not a
-    swap, and a server-down note is not either)."""
+    to try the servers before a swap. Default closing is the
+    fuller TRIAL_CLOSING; `closing` overrides it with the short
+    paste line + that note (server-down caller)."""
     if not _trial_links_current():
         await _send(update, context,
                     "🎁 အစမ်းကီး (၃ ရက်) လေးတွေက အခု ခဏ "
@@ -762,13 +774,17 @@ async def _send_trial_keys(update, context, intro, closing=None,
                     "ရွေးပေးပါနော် 😊",
                     reply_markup=MAIN_MENU)
         return
+    # Default (/trial + menu) gets the fuller TRIAL_CLOSING; a
+    # custom closing (server-down note) keeps the short paste
+    # line + that note, never the buy line.
+    tail = TRIAL_CLOSING if closing is None else (
+        f"{PASTE_LINE}\n\n{closing}")
     await _send(update, context,
                 f"{intro} (၃ ရက်)\n\n"
                 f"SG 🇸🇬\n<pre>{TRIAL_LINKS['SG']}</pre>\n\n"
                 f"JP 🇯🇵\n<pre>{TRIAL_LINKS['JP']}</pre>\n\n"
                 f"TH 🇹🇭\n<pre>{TRIAL_LINKS['TH']}</pre>\n\n"
-                f"{PASTE_LINE}\n\n"
-                f"{closing or 'ဝယ်ယူချင်ရင် Menu လေးကနေ ရွေးပေးပါနော် 😊'}",
+                f"{tail}",
                 reply_markup=reply_markup, parse_mode="HTML")
 
 

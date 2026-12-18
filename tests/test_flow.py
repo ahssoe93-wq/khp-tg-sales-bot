@@ -245,6 +245,33 @@ class TestStartTrialCopy(FlowTestCase):
         self.assertIn("(၃ ရက်)", text)
         for link in fresh.values():
             self.assertIn(f"<pre>{link}</pre>", text)
+        # Fuller trial closing (user 2026-12-19): copy/add/connect
+        # steps, 3 days + 200GB, try another server, buy via Menu.
+        self.assertIn(handlers.TRIAL_CLOSING, text)
+        self.assertIn("COPY CODE နှိပ်ပြီး ကူးပါ", text)
+        self.assertIn("Add Server ကိုနှိပ်ပြီး paste", text)
+        self.assertIn("၃ ရက်၊ 200GB", text)
+        self.assertIn("ကျန်တဲ့ဆာဗာလေးတွေ", text)
+        self.assertIn("ဝယ်ယူချင်ရင်တော့ အောက်က Menu", text)
+
+    def test_trial_custom_closing_keeps_short_paste_line(self):
+        # Server-down caller: custom closing must NOT get the
+        # fuller trial closing / buy line.
+        fresh = {}
+        for srv in ("SG", "JP", "TH"):
+            share = (handlers.PANELS[srv].get("share_host")
+                     or handlers.PANELS[srv].get("host"))
+            fresh[srv] = f"ss://x@{share}:1081#{srv}"
+        with mock.patch.dict(handlers.TRIAL_LINKS, fresh):
+            asyncio.run(handlers._send_trial_keys(
+                self._update(""), self.ctx,
+                "ဒီနေ့ရဲ့ အစမ်းကီးလေးတွေပါဗျ 😊",
+                closing="ဆာဗာ ပြင်ပြီးတာနဲ့ အကြောင်းကြားပေးပါ့မယ် ဗျ 🙏"))
+        text = self.bot.sent[-1][1]
+        self.assertIn(handlers.PASTE_LINE, text)
+        self.assertIn("ဆာဗာ ပြင်ပြီးတာနဲ့", text)
+        self.assertNotIn(handlers.TRIAL_CLOSING, text)
+        self.assertNotIn("ဝယ်ယူချင်ရင်တော့", text)
 
 
 class TestIssueOnePass(FlowTestCase):
