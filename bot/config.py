@@ -16,7 +16,7 @@ OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "KHP25")
 
 # Bot version — bump on every release. /version reports it, so a
 # stale process on the VPS is visible from the chat alone.
-VERSION = "1.2.17"
+VERSION = "1.2.18"
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "data"))
 STATE_PATH = os.environ.get(
@@ -57,19 +57,26 @@ TRIAL_LINKS = {
 
 # Sales servers ONLY — never SG-Gift / JP-Gift.
 PANELS = {
-    "SG": {"kind": "marzban", "base": "http://khp-pre8s.hi-hi.giize.com:8001",
-           "host": "khp-pre8s.hi-hi.giize.com", "port": 1081,
-           "exit_ip": "172.236.141.190", "prefix": "SG",
-           "label": "PRE8S (SG)"},
-    "TH": {"kind": "marzban", "base": "http://th-xi.giize.com:8001",
-           "host": "th-xi.giize.com", "port": 1081,
-           "exit_ip": "45.144.164.241", "prefix": "TH",
-           "label": "TH-XI (TH)"},
-    "JP": {"kind": "xui", "base": "https://pre7j.khp2555.bond:2053",
-           "path": "/xeHKEMt89vHDf7DAM3",
-           "share_host": "khp-pre7j.hi-hi.giize.com", "share_port": 1080,
-           "exit_ip": "38.143.181.53",
-           "label": "PRE7J (JP)"},
+    # v1.2.18 (2026-12-19): matched to the live KHP Family Panel
+    # sales servers — SG PRE6S (Panel id 3), TH TH157-OUTLINE
+    # (id 70), JP PRE2J (id 9). Standing rule: whenever a server
+    # is updated/added in the Panel, update/add it here too.
+    "SG": {"kind": "xui", "base": "https://pre6s.khp25555.bond:2053",
+           "path": "/Ny8gjj9TrSWN1jhiC2",
+           "share_host": "khp-pre6s.hi-hi.giize.com", "share_port": 1080,
+           "exit_ip": "45.119.200.21",
+           "label": "PRE6S (SG)"},
+    "TH": {"kind": "marzban", "base": "http://th157.premiumx.giize.com:8001",
+           "host": "th157.premiumx.giize.com", "port": 1081,
+           "exit_ip": "157.85.98.70", "prefix": "TH",
+           "label": "TH157-OUTLINE (TH)"},
+    "JP": {"kind": "xui", "base": "https://premium2j.khp2555.bond:2053",
+           "path": "/Zs7UY0UAR4dR5AxPcH",
+           "share_host": ("khp-pre2j-telegram-khp25-viber-09773510813"
+                          ".thankyouall.giize.com"),
+           "share_port": 1080,
+           "exit_ip": "38.143.181.71",
+           "label": "PRE2J (JP)"},
 }
 
 GB = 1073741824

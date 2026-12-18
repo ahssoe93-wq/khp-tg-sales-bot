@@ -2259,12 +2259,12 @@ class TestCreateTimeoutRecoveryV1215(unittest.TestCase):
         p1, p2, p3 = self._patches(_FakeMarzbanPanel(user))
         with p1, p2, p3, mock.patch.object(
                 panels, "test_key",
-                return_value=(True, "45.144.164.241")):
+                return_value=(True, "157.85.98.70")):
             ok, link, err = panels.issue_key(self._plan(), "pw")
         self.assertTrue(ok, err)
         self.assertIsNone(err)
         self.assertTrue(link.startswith("ss://"))
-        self.assertIn("th-xi.giize.com:1081", link)
+        self.assertIn("th157.premiumx.giize.com:1081", link)
         userinfo = link[5:].split("@")[0]
         decoded = base64.b64decode(
             userinfo + "=" * (-len(userinfo) % 4)).decode()
@@ -2278,13 +2278,14 @@ class TestCreateTimeoutRecoveryV1215(unittest.TestCase):
         p1, p2, p3 = self._patches(_FakeXuiPanel(found))
         with p1, p2, p3, mock.patch.object(
                 panels, "test_key",
-                return_value=(True, "38.143.181.53")):
+                return_value=(True, "38.143.181.71")):
             ok, link, err = panels.issue_key(
                 self._plan(server="JP"), "pw")
         self.assertTrue(ok, err)
         self.assertIsNone(err)
         self.assertTrue(link.startswith("ss://"))
-        self.assertIn("khp-pre7j.hi-hi.giize.com:1080", link)
+        self.assertIn("khp-pre2j-telegram-khp25-viber-09773510813"
+                          ".thankyouall.giize.com:1080", link)
 
     def test_timeout_without_landed_key_still_fails(self):
         p1, p2, p3 = self._patches(_FakeMarzbanPanel(None))
@@ -2740,3 +2741,33 @@ class TestTeachingV1217(unittest.TestCase):
                   "ကျေးဇူးပါရှင့် သုံးကြည့်လိုက်မယ်နော်",
                   "ကျေဇူးအထူးပါဗျာ့", "ရတယ်ရှင့်"):
             self.assertIn("ack", core.classify(t), t)
+
+
+class TestSalesServersV1218(unittest.TestCase):
+    """v1.2.18 — sales servers matched to the live Family Panel:
+    SG PRE6S (3X-UI), TH TH157-OUTLINE (Marzban), JP PRE2J (3X-UI).
+    Standing rule: Panel server update/add -> bot update/add too."""
+
+    def test_panels_match_family_panel_sales_servers(self):
+        from bot.config import PANELS, VERSION
+        self.assertEqual(VERSION, "1.2.18")
+        self.assertEqual(PANELS["SG"]["label"], "PRE6S (SG)")
+        self.assertEqual(PANELS["SG"]["kind"], "xui")
+        self.assertEqual(PANELS["SG"]["share_host"],
+                         "khp-pre6s.hi-hi.giize.com")
+        self.assertEqual(PANELS["SG"]["share_port"], 1080)
+        self.assertEqual(PANELS["TH"]["label"], "TH157-OUTLINE (TH)")
+        self.assertEqual(PANELS["TH"]["kind"], "marzban")
+        self.assertEqual(PANELS["TH"]["host"],
+                         "th157.premiumx.giize.com")
+        self.assertEqual(PANELS["TH"]["port"], 1081)
+        self.assertEqual(PANELS["JP"]["label"], "PRE2J (JP)")
+        self.assertEqual(PANELS["JP"]["kind"], "xui")
+        self.assertEqual(PANELS["JP"]["share_port"], 1080)
+        self.assertIn("khp-pre2j", PANELS["JP"]["share_host"])
+
+    def test_xui_cookie_is_per_server(self):
+        # SG and JP are both 3X-UI now — one shared cookie file
+        # would clobber each other's login session.
+        self.assertNotEqual(panels.Xui("SG", "pw").cookie,
+                            panels.Xui("JP", "pw").cookie)

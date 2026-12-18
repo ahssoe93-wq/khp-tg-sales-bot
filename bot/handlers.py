@@ -36,7 +36,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 
 from . import panels, state as state_mod
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
-                     PLANS, TRIAL_LINKS, VERSION)
+                     PANELS, PLANS, TRIAL_LINKS, VERSION)
 from .sales_core import (MM, CREDIT_DAYS, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
                          classify, classify_photo,
                          clean_tag_name, count_escalations_today, decide,
@@ -2424,8 +2424,7 @@ async def health_job(context):
     now_ms = int(now_mm().timestamp() * 1000)
     changed = False
     for server, up in ups.items():
-        label = {"SG": "PRE8S (SG)", "TH": "TH-XI (TH)",
-                 "JP": "PRE7J (JP)"}[server]
+        label = PANELS[server]["label"]
         was = st.get("server_down", {}).get(server)
         if not up:
             if not was:

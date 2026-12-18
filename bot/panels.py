@@ -1,6 +1,6 @@
 """Panel clients for the KHP Telegram sales bot.
 
-Marzban (SG PRE8S, TH TH-XI) and 3X-UI (JP PRE7J). Ported from
+3X-UI (SG PRE6S, JP PRE2J) and Marzban (TH TH157-OUTLINE). Ported from
 ~/workspace/tools/telegram/tg_sales.py — same API calls, same lessons:
 - Marzban: PUT an explicit password right after creating (auto-generated
   passwords are NOT applied to the running core).
@@ -126,7 +126,7 @@ class Xui:
         self.base = self.cfg["base"] + self.cfg["path"]
         self.pw = password
         self.csrf = None
-        self.cookie = "/tmp/khp_bot_xui_jp.txt"
+        self.cookie = f"/tmp/khp_bot_xui_{server.lower()}.txt"
 
     def login(self):
         curl([f"{self.base}/"], self.cookie)
