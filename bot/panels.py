@@ -18,6 +18,7 @@ import datetime
 import json
 import os
 import sqlite3
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -209,10 +210,22 @@ def swap_key(customer, target_server, pw=None, dry_run=False,
                         % (_sid(old_server), _q(tag)))
             name, link = tag, out.get("link")
         else:
-            out = _call(
-                "POST", "/api/server/%d/clients/%s/move"
-                % (_sid(old_server), _q(tag)),
-                {"target_server_id": _sid(target_server)})
+            try:
+                out = _call(
+                    "POST", "/api/server/%d/clients/%s/move"
+                    % (_sid(old_server), _q(tag)),
+                    {"target_server_id": _sid(target_server)})
+            except PanelApiError as exc:
+                if "client not found" not in str(exc):
+                    raise
+                # A key created seconds ago can miss the Panel's
+                # cached backend list — refresh it and retry once.
+                clients(old_server)
+                time.sleep(2)
+                out = _call(
+                    "POST", "/api/server/%d/clients/%s/move"
+                    % (_sid(old_server), _q(tag)),
+                    {"target_server_id": _sid(target_server)})
             name, link = out.get("name") or tag, out.get("link")
     except PanelApiError as exc:
         return False, None, None, str(exc)
