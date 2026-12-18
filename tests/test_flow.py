@@ -1607,3 +1607,39 @@ class TestV140Batch(FlowTestCase):
         self.assertIn("B__1_1_2027 (TH)", labels)
         self.assertFalse(any("Old__" in lb for lb in labels))
         self.assertIn("❌ မပြောင်းတော့ဘူး", labels)
+
+    def test_mykeys_dedupes_and_hides_expired(self):
+        # User 2026-12-19 05:18: mykeys still showed duplicate old
+        # test records; same dedupe+active filter as change/renew,
+        # display-only (state records untouched), usage line kept.
+        now_ms = int(now_mm().timestamp() * 1000)
+        future = now_ms + 30 * 86400 * 1000
+        self.st["issued_keys"] = [
+            {"tag": "A__1_1_2027", "server": "SG",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 3000, "gb": 400},
+            {"tag": "A__1_1_2027", "server": "SG",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 2000, "gb": 400},
+            {"tag": "A__1_1_2027", "server": "SG",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 1000, "gb": 400},
+            {"tag": "B__1_1_2027", "server": "TH",
+             "buyer_user_id": self.user.id, "expiry_ms": future,
+             "issued_ms": now_ms - 500, "gb": 400},
+            {"tag": "Old__1_1_2026", "server": "JP",
+             "buyer_user_id": self.user.id,
+             "expiry_ms": now_ms - 1000,
+             "issued_ms": now_ms - 9000, "gb": 400},
+        ]
+        status = (future, 400 * handlers.GB, 0)
+        with mock.patch.object(handlers.panels, "get_key_status",
+                               return_value=status):
+            asyncio.run(handlers.cmd_mykeys(
+                self._update("/mykeys"), self.ctx))
+        _chat, text, _kwargs = self.bot.sent[-1]
+        self.assertEqual(text.count("A__1_1_2027 (SG)"), 1)
+        self.assertIn("B__1_1_2027 (TH)", text)
+        self.assertNotIn("Old__", text)
+        self.assertIn("သုံးပြီး — 0.0GB / 400GB", text)
+        self.assertEqual(len(self.st["issued_keys"]), 5)

@@ -202,9 +202,10 @@ def _owned_keys(st, user_id, active_only=False):
             if k.get("buyer_user_id") == user_id]
     if not active_only:
         return keys
-    # v1.4.0: change/renew lists — one row per name+server (latest
-    # record wins), expired keys hidden. Repeated test issues had
-    # shown the same name 3x (user 2026-12-19).
+    # v1.4.0: change/renew/mykeys lists — one row per name+server
+    # (latest record wins), expired keys hidden. Repeated test
+    # issues had shown the same name 3x (user 2026-12-19).
+    # Display-only: state records are never deleted here.
     now_ms = int(now_mm().timestamp() * 1000)
     best = {}
     for k in keys:
@@ -981,7 +982,7 @@ async def _do_change(update, context, st, user, customer, target_server):
 
 # ---------------------------------------------------------------- my keys
 async def _my_keys(update, context, st, user):
-    owned = _owned_keys(st, user.id)
+    owned = _owned_keys(st, user.id, active_only=True)
     if not owned:
         await _send(update, context,
                     "ဝယ်ထားတဲ့ ကီးလေး မရှိသေးဘူးဗျ 😊\n\n"
