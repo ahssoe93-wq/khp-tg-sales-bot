@@ -334,7 +334,7 @@ class TestIssueOnePass(FlowTestCase):
                                return_value=fresh_ocr):
             self._photo(SLIP)
         self.assertIn("verified_slip", self._customer())
-        self.assertTrue(any("ဘယ်ဆာဗာလေး ဝယ်ချင်လဲခင်ဗျ" in t
+        self.assertTrue(any("ဘယ် Server လေး ယူမလဲ" in t
                             for t in self._edited_texts()))
         self._callback("buy:s:JP")
         key_texts = [t for _c, t, _k in self.bot.sent if "<pre>" in t]
