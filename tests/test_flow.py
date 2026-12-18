@@ -242,6 +242,11 @@ class TestStartTrialCopy(FlowTestCase):
                                            self.ctx))
         _chat, text, kwargs = self.bot.sent[-1]
         self.assertEqual(kwargs.get("parse_mode"), "HTML")
+        # Video link stays tappable, preview card disabled
+        # (user 2026-12-19 04:01: no big video preview).
+        preview = kwargs.get("link_preview_options")
+        self.assertIsNotNone(preview)
+        self.assertTrue(preview.is_disabled)
         self.assertIn("(၃ ရက်)", text)
         for link in fresh.values():
             self.assertIn(f"<pre>{link}</pre>", text)

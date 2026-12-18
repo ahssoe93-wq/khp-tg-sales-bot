@@ -33,7 +33,8 @@ import re
 import time
 
 from telegram import (BotCommand, BotCommandScopeChat,
-                      InlineKeyboardButton, InlineKeyboardMarkup, Update)
+                      InlineKeyboardButton, InlineKeyboardMarkup,
+                      LinkPreviewOptions, Update)
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
@@ -214,11 +215,15 @@ def _strip_head(text):
     return text[2:] if text.startswith("၊ ") else text
 
 
-async def _send(update, context, text, reply_markup=None, parse_mode=None):
+async def _send(update, context, text, reply_markup=None, parse_mode=None,
+                link_preview_options=None):
     text = _strip_head(text)
+    kwargs = {}
+    if link_preview_options is not None:
+        kwargs["link_preview_options"] = link_preview_options
     await context.bot.send_message(chat_id=update.effective_chat.id,
                                    text=text, reply_markup=reply_markup,
-                                   parse_mode=parse_mode)
+                                   parse_mode=parse_mode, **kwargs)
 
 
 PASTE_LINE = "ကူးပြီး Outline app ထဲ paste လုပ်ပါဗျ 🙏"
@@ -787,7 +792,12 @@ async def _send_trial_keys(update, context, intro, closing=None,
                 f"JP 🇯🇵\n<pre>{TRIAL_LINKS['JP']}</pre>\n\n"
                 f"TH 🇹🇭\n<pre>{TRIAL_LINKS['TH']}</pre>\n\n"
                 f"{tail}",
-                reply_markup=reply_markup, parse_mode="HTML")
+                reply_markup=reply_markup, parse_mode="HTML",
+                # The embedded how-to video link stays tappable, but
+                # Telegram must not expand it into a big preview card
+                # under the trial keys (user 2026-12-19 04:01).
+                link_preview_options=LinkPreviewOptions(
+                    is_disabled=True))
 
 
 # ---------------------------------------------------------------- change / swap
