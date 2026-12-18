@@ -3,9 +3,11 @@
 v1.3.0 (user order 2026-12-19 02:43): BOT-STYLE selling only.
 The human-like free-text sales conversation is REMOVED — customers
 use the inline Menu / commands (buy / renew / my keys / change /
-trial / prices / help), step by step with buttons. Free text
-outside an expected input step (key name, support message) gets
-ONE short bot message + the main menu. No sales-staff persona.
+trial / prices / help), step by step with buttons. The bot answers NO free-text
+questions (user order 2026-12-19 02:50): it replies only to a
+Command, a Menu button, a slip photo, or a necessary in-flow
+input (key name, support message). Anything else just gets the
+Commands/Menu sent back. No sales-staff persona.
 
 Slip flow unchanged in strength: a slip photo immediately gets a
 "checking" status message, then the result (verified -> key sent
@@ -729,6 +731,21 @@ async def _fraud_reject(update, context, st, user, customer, ocr, path,
     return pid
 
 
+def _trial_links_current():
+    """Trial links are rotated by the owner himself. Only ship
+    them when they sit on the CURRENT sales servers (share host
+    matches PANELS) — stale links on old servers must never go
+    to customers (2026-12-19 02:50: 3-day trial command)."""
+    from urllib.parse import urlparse
+    for server in ("SG", "JP", "TH"):
+        link = TRIAL_LINKS.get(server) or ""
+        share = (PANELS[server].get("share_host")
+                 or PANELS[server].get("host"))
+        if urlparse(link).hostname != share:
+            return False
+    return True
+
+
 async def _send_trial_keys(update, context, intro, closing=None,
                            reply_markup=None):
     """Today's trial keys as one-tap-copy code blocks (the same
@@ -736,8 +753,16 @@ async def _send_trial_keys(update, context, intro, closing=None,
     to try the servers before a swap. `closing` overrides the
     default swap-flavoured line (v1.2.11: a trial ASK is not a
     swap, and a server-down note is not either)."""
+    if not _trial_links_current():
+        await _send(update, context,
+                    "🎁 အစမ်းကီး (၃ ရက်) လေးတွေက အခု ခဏ "
+                    "မရသေးဘူးဗျ 🙏\n\n"
+                    "အောက်က Menu လေးကနေ လိုချင်တာလေး "
+                    "ရွေးပေးပါနော် 😊",
+                    reply_markup=MAIN_MENU)
+        return
     await _send(update, context,
-                f"{intro}\n\n"
+                f"{intro} (၃ ရက်)\n\n"
                 f"SG 🇸🇬\n<pre>{TRIAL_LINKS['SG']}</pre>\n\n"
                 f"JP 🇯🇵\n<pre>{TRIAL_LINKS['JP']}</pre>\n\n"
                 f"TH 🇹🇭\n<pre>{TRIAL_LINKS['TH']}</pre>\n\n"
@@ -1487,30 +1512,6 @@ HONEST_CHECKING_LINE = (
     "အတည်ပြုပြီးတာနဲ့ Key လေး ချက်ချင်း ပို့ပေးပါ့မယ်နော် — ခဏလေး စောင့်ပေးပါဗျ 🙏")
 
 
-_QUESTION_MARKERS = ("?", "？", "လား", "လဲ", "မလဲ", "ဘယ်လို",
-                     "ဘာလို့", "ဘယ်မှာ", "ဘယ်တော့", "ဘယ်လောက်",
-                     "ရလား", "ရှိလား", "သိလား", "ပြောပြ", "ရှင်းပြ",
-                     "how", "why", "what", "when", "where")
-
-
-def _is_question(text):
-    """Question-like free text the bot has no menu flow for."""
-    t = text.lower()
-    return any(m in t for m in _QUESTION_MARKERS)
-
-
-async def _forward_unknown(context, st, user, customer, text):
-    """Log + forward an unknown question to the owner (anti-spam:
-    _alert_owner dedups per customer per hour; the phrase log
-    always records it for the daily digest). Never guess an
-    answer, never dead-end the customer (user 2026-12-19 02:48)."""
-    log_unknown_phrase(text, os.path.dirname(state_mod.STATE_PATH))
-    await _alert_owner(context, st, user.id, customer,
-                       "unknown_question",
-                       f"Bot မသိတဲ့ မေးခွန်း: {text[:200]}",
-                       "ဝယ်သူကို Menu + Admin ခလုတ် ပြထားပါတယ်ဗျ")
-
-
 async def on_text(update, context):
     """Bot-style text handling (v1.3.0): NO free-text conversation.
     Text is only accepted inside a structured step — the key-name
@@ -1551,16 +1552,6 @@ async def on_text(update, context):
                     "✅ Admin ထံ စာလေး ပို့ပေးလိုက်ပါပြီဗျ။ ပြန်ဆက်သွယ်ပေးပါ့မယ်နော် 🙏",
                     reply_markup=MAIN_MENU)
         return
-    # A question with no menu flow: log + forward to the owner,
-    # whatever step the customer is in (the step prompt below
-    # still shows, so they are never dead-ended).
-    is_question = _is_question(text)
-    if is_question and (customer.get("verified_slip")
-                        or customer.get("checking_slip")
-                        or customer.get("pending_owner")
-                        or customer.get("awaiting_slip")
-                        or expecting in ("server", "months")):
-        await _forward_unknown(context, st, user, customer, text)
     # A verified slip is held, waiting only for the server choice:
     # show the server buttons again (never chat about it).
     if customer.get("verified_slip"):
@@ -1591,17 +1582,10 @@ async def on_text(update, context):
                     reply_markup=MONTHS_KB)
         state_mod.save(st)
         return
-    if is_question:
-        await _forward_unknown(context, st, user, customer, text)
-        await _send(update, context,
-                    "အဲ့ဒါလေးတော့ ကျွန်တော် သေချာ မဖြေနိုင်သေးဘူးဗျ 🙏\n\n"
-                    "Admin ကို မေးပေးထားပါတယ်နော် — ပြန်ဆက်သွယ်ပေးပါ့မယ်ဗျ။\n"
-                    "အောက်က Menu လေးကနေလည်း လိုချင်တာလေး ရွေးနိုင်ပါတယ်နော်၊ "
-                    "Admin နဲ့ တိုက်ရိုက် ပြောချင်ရင်လည်း ခလုတ်လေး "
-                    "နှိပ်ပေးပါဗျ 😊",
-                    reply_markup=UNKNOWN_KB)
-        state_mod.save(st)
-        return
+    # Commands-only (2026-12-19 02:50): any other message — a
+    # question, chat, anything — just gets the Commands/Menu
+    # back. Silent phrase log only; no Q&A, no forwarding.
+    log_unknown_phrase(text, os.path.dirname(state_mod.STATE_PATH))
     await _send(update, context, FREE_TEXT_LINE, reply_markup=MAIN_MENU)
     state_mod.save(st)
 

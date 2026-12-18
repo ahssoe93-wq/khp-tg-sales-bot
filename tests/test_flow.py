@@ -212,11 +212,32 @@ class FlowTestCase(unittest.TestCase):
 
 
 class TestStartTrialCopy(FlowTestCase):
-    def test_trial_links_are_one_tap_code_blocks(self):
+    def test_stale_trial_links_not_shipped(self):
+        # Configured trial links sit on OLD servers (PRE8S/PRE4J/
+        # TH-XI), not the current sales servers — /trial must not
+        # ship them; it says temporarily unavailable + menu.
+        self.assertFalse(handlers._trial_links_current())
         asyncio.run(handlers.cmd_trial(self._update("/trial"), self.ctx))
-        chat_id, text, kwargs = self.bot.sent[-1]
-        self.assertEqual(kwargs.get("parse_mode"), "HTML")
+        text = self.bot.sent[-1][1]
+        self.assertIn("အစမ်းကီး (၃ ရက်)", text)
+        self.assertIn("မရသေးဘူး", text)
         for link in TRIAL_LINKS.values():
+            self.assertNotIn(link, text)
+
+    def test_current_trial_links_sent_as_code_blocks(self):
+        fresh = {}
+        for srv in ("SG", "JP", "TH"):
+            share = (handlers.PANELS[srv].get("share_host")
+                     or handlers.PANELS[srv].get("host"))
+            fresh[srv] = f"ss://x@{share}:1081#{srv}"
+        with mock.patch.dict(handlers.TRIAL_LINKS, fresh):
+            self.assertTrue(handlers._trial_links_current())
+            asyncio.run(handlers.cmd_trial(self._update("/trial"),
+                                           self.ctx))
+        _chat, text, kwargs = self.bot.sent[-1]
+        self.assertEqual(kwargs.get("parse_mode"), "HTML")
+        self.assertIn("(၃ ရက်)", text)
+        for link in fresh.values():
             self.assertIn(f"<pre>{link}</pre>", text)
 
 
@@ -1443,19 +1464,15 @@ class TestBotStyleV130(FlowTestCase):
         self.assertEqual(len(self.st["pending_slips"]), 0)
         self.assertFalse(self._customer().get("checking_slip"))
 
-    def test_unknown_question_forwarded_not_dead_ended(self):
+    def test_question_gets_commands_menu_only(self):
+        # 2026-12-19 02:50: bot answers NO questions — any other
+        # message just gets the Commands/Menu back, no forwarding.
         self._text("Outline ကို Smart TV မှာ သုံးလို့ရလား")
-        # Natural honest reply + menu with Admin button.
-        _chat, text, kwargs = self.bot.sent[-1]
-        self.assertIn("သေချာ မဖြေနိုင်သေးဘူး", text)
-        self.assertIn("Admin ကို မေးပေးထားပါတယ်", text)
-        labels = [b.text for row in
-                  kwargs["reply_markup"].inline_keyboard for b in row]
-        self.assertIn("🛒 Key ဝယ်မယ်", labels)
-        self.assertIn("📩 Admin နဲ့ တိုက်ရိုက်ပြောမယ်", labels)
-        # Question forwarded to the owner.
-        self.assertTrue(any("Smart TV" in t
-                            for t in self._owner_texts()))
+        self.assertEqual(len(self.bot.sent), 1)
+        _chat, text, kwargs = self.bot.sent[0]
+        self.assertIn("Menu လေးကနေ", text)
+        self.assertIs(kwargs.get("reply_markup"), handlers.MAIN_MENU)
+        self.assertEqual(self._owner_texts(), [])
 
     def test_plain_free_text_not_forwarded(self):
         self._text("မင်္ဂလာပါ")
