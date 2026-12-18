@@ -2430,6 +2430,12 @@ class TestPanelApiV140(unittest.TestCase):
         self.assertEqual(add[2]["gb"], 3000)
         self.assertEqual(add[2]["actual_price"], 18000)
         self.assertEqual(add[2]["channel"], "tg")
+        # Exact 180-day term, not calendar months.
+        import datetime as _dt
+        exp = _dt.date.fromisoformat(add[2]["expiry_date"])
+        today = _dt.datetime.now(_dt.timezone(
+            _dt.timedelta(hours=6, minutes=30))).date()
+        self.assertEqual((exp - today).days, 180)
         self.assertFalse(add[2]["credit"])
         self.assertTrue(calls[1][1].endswith("/diagnose"))
 
@@ -2486,6 +2492,35 @@ class TestPanelApiV140(unittest.TestCase):
                          "/api/server/3/clients/"
                          "Tester__19_1_2027/move")
         self.assertEqual(calls[0][1], {"target_server_id": 70})
+
+    def test_renew_via_edit_extend(self):
+        calls = []
+        def fake_call(method, path, payload=None, timeout=60):
+            calls.append((path, payload))
+            if path.endswith("/clients"):
+                return {"ok": True, "clients": [
+                    {"name": "Tester__19_1_2027",
+                     "expiry": 1800000000, "limit": 1, "used": 0}]}
+            if path.endswith("/edit"):
+                return {"ok": True, "name": "Tester__20_4_2027",
+                        "link": "ss://x@h:1080#Tester",
+                        "expiry": 1807776000,
+                        "extension_sale_recorded": True}
+            if path.endswith("/gb-reset"):
+                return {"ok": True}
+            return {"ok": True, "checks": [
+                {"key": "test_connect", "ok": True, "detail": "OK"}]}
+        plan = self._plan(months=3)
+        plan["renew_tag"] = "Tester__19_1_2027"
+        with mock.patch.object(panels, "_call", fake_call):
+            ok, link, err = panels.issue_key(plan)
+        self.assertTrue(ok, err)
+        self.assertEqual(plan["tag"], "Tester__20_4_2027")
+        edit = [c for c in calls if c[0].endswith("/edit")][0]
+        self.assertEqual(edit[1]["extend_months"], 3)
+        self.assertEqual(edit[1]["actual_price"], 10000)
+        self.assertTrue(any(c[0].endswith("/gb-reset")
+                            for c in calls))
 
     def test_plans_4_5_6(self):
         from bot.config import AMOUNT_TO_MONTHS, PLANS

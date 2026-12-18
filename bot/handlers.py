@@ -608,7 +608,16 @@ async def _issue_flow(update, context, st, user, customer, months, server,
         # amount: the credit entry is marked paid, or the day-3
         # delete would fire on a key the customer already paid
         # for — nothing ever set paid=True before.
-        _mark_credit_paid(st, user.id, plan["price"])
+        settled = _mark_credit_paid(st, user.id, plan["price"])
+        if settled:
+            # Panel credit debt must not linger: the fresh paid
+            # key above is the counted sale.
+            try:
+                await asyncio.to_thread(
+                    panels.credit_dismiss, settled["server"],
+                    settled["key_tag"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("credit dismiss failed: %s", exc)
     if txn:
         record_used_txn(txn, {"source": "issued",
                               "buyer": plan["tag"], "server": server})

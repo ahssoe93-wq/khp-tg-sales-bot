@@ -146,11 +146,20 @@ def issue_key(plan, pw=None, dry_run=False):
     server = plan["server"]
     months = int(plan["months"])
     gb = int(plan["total_gb"] // GB)
+    # Exact term: 30 days per month (user terms 30/60/90/120/
+    # 150/180) — Panel preset expiry is calendar months, so the
+    # expiry date is always sent explicitly.
+    expiry_date = (datetime.datetime.now(
+        datetime.timezone(datetime.timedelta(hours=6, minutes=30))
+    ).date() + datetime.timedelta(days=30 * months)).isoformat()
+    if plan.get("renew_tag") and not plan.get("credit"):
+        return _renew_via_edit(plan, server, months, gb)
     payload = {
         "name": plan.get("base_name")
                 or str(plan.get("tag", "")).split("__")[0],
         "months": months,
         "gb": gb,
+        "expiry_date": expiry_date,
         "actual_price": int(plan["price"]),
         "channel": "tg",
         "credit": bool(plan.get("credit")),
@@ -193,6 +202,81 @@ def issue_key(plan, pw=None, dry_run=False):
     if out.get("limit"):
         plan["total_gb"] = int(out["limit"])
     return True, link, None
+
+
+def _renew_via_edit(plan, server, months, gb):
+    """Paid renewal = Panel edit with extend_months: books the
+    extension sale on the payment day (Panel rule), expiry =
+    old expiry + 30*months (early renewal keeps remaining days;
+    already-expired restarts from today), GB reset to the full
+    tier. The plain /renew endpoint records NO sale — never use
+    it for paid renewals. Falls back to a fresh add-key only
+    when the old key is not in the Panel list at all."""
+    tag = plan["renew_tag"]
+    try:
+        cur = find_client(server, tag)
+    except PanelApiError as exc:
+        return False, None, str(exc)
+    if not cur:
+        plan = dict(plan)
+        plan.pop("renew_tag", None)
+        return issue_key(plan)
+    mm = datetime.timezone(datetime.timedelta(hours=6, minutes=30))
+    today = datetime.datetime.now(mm).date()
+    old_exp = cur.get("expiry") or 0
+    base = today
+    if old_exp:
+        old_date = datetime.datetime.fromtimestamp(old_exp, mm).date()
+        # 3X-UI expiry is named-date+1 00:00; Marzban 23:59 named.
+        if old_date > today:
+            base = old_date - datetime.timedelta(days=1) \
+                if PANELS[server]["kind"] == "xui" else old_date
+    new_date = base + datetime.timedelta(days=30 * months)
+    payload = {"extend_months": months, "months": months,
+               "gb": gb, "expiry_date": new_date.isoformat(),
+               "actual_price": int(plan["price"]),
+               "channel": "tg",
+               "dont_count": bool(plan.get("dont_count"))}
+    try:
+        out = _call("POST", "/api/server/%d/clients/%s/edit"
+                    % (_sid(server), _q(tag)), payload)
+    except PanelApiError as exc:
+        return False, None, str(exc)
+    name = out.get("name") or tag
+    link = out.get("link")
+    if not link:
+        return False, None, "panel edit reply missing link"
+    if not plan.get("dont_count") and \
+            not out.get("extension_sale_recorded"):
+        return False, None, ("renewed %s but Panel recorded no "
+                             "extension sale" % name)
+    # Fresh full GB for the new term (edit preserves lifetime
+    # used against the new limit otherwise).
+    try:
+        _call("POST", "/api/server/%d/clients/%s/gb-reset"
+              % (_sid(server), _q(name)), {})
+    except PanelApiError as exc:
+        return False, None, "gb-reset after renew failed: %s" % exc
+    ok, detail = _test_connect_ok(server, name)
+    if not ok:
+        return False, None, ("renewed %s but test-connect "
+                             "failed: %s" % (name, detail))
+    plan["tag"] = name
+    plan["named"] = _named_from_iso(new_date.isoformat())
+    if out.get("expiry"):
+        plan["xui_expiry_ms"] = int(out["expiry"]) * 1000
+    plan["total_gb"] = gb * GB
+    return True, link, None
+
+
+def credit_dismiss(server, tag):
+    """Remove a Panel credit debt without touching the key —
+    used when the bot settles a credit with a fresh paid key
+    (the paid key is the counted sale; the debt must not linger
+    in the Panel CREDIT list)."""
+    out = _call("POST", "/api/credits/dismiss",
+                {"server_id": _sid(server), "name": tag})
+    return bool(out.get("ok"))
 
 
 def swap_key(customer, target_server, pw=None, dry_run=False,
