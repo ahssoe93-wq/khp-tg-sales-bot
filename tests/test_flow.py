@@ -83,6 +83,7 @@ class FakeBot:
         self.sent = []      # (chat_id, text, kwargs)
         self.pinned = []    # (chat_id, message_id)
         self.photos = []    # (chat_id, caption)
+        self.edited = []    # (chat_id, message_id, text, kwargs)
 
     async def send_message(self, chat_id, text, **kwargs):
         self.sent.append((chat_id, text, kwargs))
@@ -91,6 +92,10 @@ class FakeBot:
     async def send_photo(self, chat_id, photo, caption=None, **kwargs):
         self.photos.append((chat_id, caption))
         return FakeMessage(message_id=len(self.photos))
+
+    async def edit_message_text(self, chat_id, message_id, text, **kwargs):
+        self.edited.append((chat_id, message_id, text, kwargs))
+        return FakeMessage(text=text, message_id=message_id)
 
     async def pin_chat_message(self, chat_id, message_id, **kwargs):
         self.pinned.append((chat_id, message_id))
@@ -182,6 +187,12 @@ class FlowTestCase(unittest.TestCase):
         """Texts sent to the customer (not owner alerts)."""
         return [t for c, t, _k in self.bot.sent if c == self.user.id]
 
+    def _edited_texts(self):
+        return [t for _c, _m, t, _k in self.bot.edited]
+
+    def _all_customer_texts(self):
+        return self._customer_texts() + self._edited_texts()
+
     def _owner_texts(self):
         """Texts sent to the owner (alerts + escalations)."""
         return [t for c, t, _k in self.bot.sent if c == OWNER_ID]
@@ -200,55 +211,9 @@ class FlowTestCase(unittest.TestCase):
         return self.st["customers"][str(self.user.id)]
 
 
-class TestScreenshotReplay(FlowTestCase):
-    """The exact 03:26-03:34 live test: /start -> 2 months -> SG ->
-    'ကြာလိုက်တာ' -> 'ပို့ထားပြီးပြီလေ' -> 'ပို့ထားပြီးပြီလို့' ->
-    'လီးပဲ'. The plan prompt must be sent EXACTLY ONCE."""
-
-    def test_plan_prompt_sent_exactly_once(self):
-        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
-        self._callback("buy:m:2")
-        q = self._callback("buy:s:SG")
-        # The ask_slip prompt goes out once, on the server choice.
-        self.assertEqual(len(q.edited), 1)
-        self.assertIn("2 လ (SG) ယူမယ်နော်", q.edited[0][0])
-        self.assertTrue(self._customer().get("awaiting_slip"))
-        self._text("ကြာလိုက်တာ")
-        self.assertEqual(self.bot.sent[-1][1],
-                         "slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏")
-        self._text("ပို့ထားပြီးပြီလေ")
-        self.assertIn("slip ပုံ မရောက်သေးဘူးဗျ", self.bot.sent[-1][1])
-        self._text("ပို့ထားပြီးပြီလို့")
-        self.assertIn("slip ပုံ မရောက်သေးဘူး", self.bot.sent[-1][1])
-        self._text("လီးပဲ")
-        self.assertIn("တောင်းပန်ပါတယ်", self.bot.sent[-1][1])
-        # The full plan prompt appears exactly once in the whole
-        # conversation (the server-choice edit, not in bot.sent).
-        self.assertEqual(self._plan_prompt_count(), 0)
-        full = " ".join(t for _c, t, _k in self.bot.sent)
-        self.assertNotIn("2 လ (SG) ယူမယ်နော်", full)
-
-    def test_bare_server_answer_asks_slip_once_then_stops(self):
-        # Text-only path: "ဝယ်မယ်" -> ask months, "3လ" -> ask
-        # server, "JP" -> ask_slip once. Later texts never re-ask.
-        self._text("ဝယ်မယ်")
-        self.assertTrue(any("ဘယ်နှစ်လယူမလဲ" in t
-                            for _c, t, _k in self.bot.sent))
-        self._text("3လ")
-        self.assertTrue(any("ဘယ်ဆာဗာလေး" in t
-                            for _c, t, _k in self.bot.sent))
-        self._text("JP")
-        self.assertIn("3 လ (JP) ယူမယ်နော်", self.bot.sent[-1][1])
-        self.assertTrue(self._customer().get("awaiting_slip"))
-        self._text("ဟုတ်ကဲ့")
-        self.assertEqual(self.bot.sent[-1][1], "slip လေး ပို့ပေးနော် 🙏")
-        self._text("ပို့ထားပြီးပြီ")
-        self.assertIn("slip ပုံ မရောက်သေးဘူးဗျ", self.bot.sent[-1][1])
-
-
 class TestStartTrialCopy(FlowTestCase):
     def test_trial_links_are_one_tap_code_blocks(self):
-        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
+        asyncio.run(handlers.cmd_trial(self._update("/trial"), self.ctx))
         chat_id, text, kwargs = self.bot.sent[-1]
         self.assertEqual(kwargs.get("parse_mode"), "HTML")
         for link in TRIAL_LINKS.values():
@@ -260,8 +225,9 @@ class TestIssueOnePass(FlowTestCase):
                        return_value=(True, FAKE_LINK, None))
     def test_confident_slip_issues_key_in_one_pass(self, _mock_issue):
         # Fresh confident slip (mocked OCR, fresh txn) + plan preset.
-        self._callback("buy:m:3")
         self._callback("buy:s:SG")
+        self._callback("buy:m:3")
+        self._callback("name:use")
         fresh_ocr = {"amount_ks": 10000, "date": "03/12/2026",
                      "recipient": "U Aung Hein Soe",
                      "raw_text": "01009998887776665555",
@@ -302,9 +268,9 @@ class TestIssueOnePass(FlowTestCase):
                                return_value=fresh_ocr):
             self._photo(SLIP)
         self.assertIn("verified_slip", self._customer())
-        self.assertTrue(any("ဘယ်ဆာဗာလေး" in t
-                            for _c, t, _k in self.bot.sent))
-        self._text("JP")
+        self.assertTrue(any("Server လေး" in t
+                            for t in self._edited_texts()))
+        self._callback("buy:s:JP")
         key_texts = [t for _c, t, _k in self.bot.sent if "<pre>" in t]
         self.assertEqual(len(key_texts), 1)
         self.assertEqual(len(self.st["issued_keys"]), 1)
@@ -313,7 +279,7 @@ class TestIssueOnePass(FlowTestCase):
 
 
 class TestCheckingFlow(FlowTestCase):
-    def test_how_long_while_checking_gets_varied_then_honest_line(self):
+    def test_unclear_slip_pending_and_status_line(self):
         # v1.2 (user 2026-12-03 04:28): the old code answered EVERY
         # message with the same "စစ်နေတုန်းဗျ" line forever. Now the
         # line VARIES, and a second "how long" gets the plain truth.
@@ -331,29 +297,28 @@ class TestCheckingFlow(FlowTestCase):
         # AND the owner alerted at once that a key waits on /ok.
         self.assertTrue(self._customer().get("checking_slip"))
         self.assertEqual(len(self.st["pending_slips"]), 1)
-        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Admin ကိုယ်တိုင်" in t
+                            and "စစ်ဆေးနေပါတယ်" in t
+                            for t in self._edited_texts()))
         self.assertTrue(any("🔴 ထူးခြားချက်" in t
                             and "/pending ထဲ ထည့်ထားတယ်" in t
                             and "/ok 1 SG 3" in t
                             for t in self._owner_texts()))
+        # v1.3.0 bot-style: free text while checking gets ONE
+        # short status line + menu, never a conversation.
         self._text("ဘယ်လောက်ကြာမလဲ")
         first = self._customer_texts()[-1]
-        self.assertNotEqual(first, "စစ်နေတုန်းဗျ၊ ခနလေးဗျ 🙏")
-        self.assertNotIn("၄,၀၀၀", first)
+        self.assertIn("Slip လေး စစ်ဆေးနေတုန်း", first)
         self._text("ကြာလိုက်တာ")
         second = self._customer_texts()[-1]
-        self.assertNotEqual(second, first)
-        self.assertIn("ပိုင်ရှင် ကိုယ်တိုင်", second)
-        # After the honest reply the customer is no longer in the
-        # checking loop.
-        self.assertFalse(self._customer().get("checking_slip"))
-        self.assertTrue(self._customer().get("pending_owner"))
+        self.assertIn("Slip လေး စစ်ဆေးနေတုန်း", second)
+        self.assertTrue(self._customer().get("checking_slip"))
 
     def test_bare_qr_asks_for_full_slip(self):
         # Real bare-QR photo: decodes, no amount/recipient/date.
-        self._callback("buy:m:2")
         self._callback("buy:s:SG")
+        self._callback("buy:m:2")
+        self._callback("name:use")
         self._photo(BARE_QR)
         self.assertTrue(any("slip ပုံအပြည့်" in t
                             for t in self._customer_texts()))
@@ -399,8 +364,9 @@ class TestCheckingFlow(FlowTestCase):
             self._photo(SLIP)
         self.assertTrue(any("ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ" in t
                             for t in self._customer_texts()))
-        self.assertTrue(all("စစ်ဆေးနေပါတယ်" not in t
-                            for t in self._customer_texts()))
+        # Status message was edited to the ❌ result.
+        self.assertTrue(any(t.startswith("❌") for t in
+                            self._edited_texts()))
         # v1.2: the rejection AND a /pending entry + owner alert.
         self.assertEqual(len(self.st["pending_slips"]), 1)
         self.assertTrue(any("🔴 ထူးခြားချက်" in t
@@ -432,208 +398,6 @@ class TestDigestJob(FlowTestCase):
     def test_digest_silent_when_nothing_new(self):
         asyncio.run(handlers.digest_job(self.ctx))
         self.assertEqual(self.bot.sent, [])
-
-
-class TestLoopFix111(FlowTestCase):
-    """v1.1.1 — the user's 03:59 screenshot: after the v1.1 update the
-    bot still looped, asking "ဘယ်ဆာဗာလေး ယူမလဲ၊ ဘယ်နှစ်လယူမလဲနော်"
-    on "SG", then again on "3", then again on "SG". Root causes: a
-    bare "3" was not detected as months, and the final fallback
-    re-asked BOTH questions without ever setting expecting. Second
-    part: months=2 was STALE from an earlier test session, so the bot
-    declared "2 လ (SG) ယူမယ်နော်" when he had only sent "SG"."""
-
-    def _fresh_ocr(self, amount=10000):
-        # v1.2.9: a real slip always carries a txn number — a
-        # confident slip with no txn is now held for owner review,
-        # never auto-issued, so the mock needs one.
-        return {"amount_ks": amount, "date": "03/12/2026",
-                "recipient": "U Aung Hein Soe",
-                "raw_text": "01007776665554443333",
-                "confident": True, "qr_text": None,
-                "qr_check": "none", "qr_date": None,
-                "qr_date_mismatch": False, "qr_expired": False}
-
-    def _no_both_question(self):
-        full = " ".join(t for _c, t, _k in self.bot.sent)
-        self.assertNotIn("ဘယ်ဆာဗာလေး ယူမလဲ၊ ဘယ်နှစ်လယူမလဲနော်",
-                         full)
-
-    def test_user_screenshot_replay(self):
-        # /start -> "SG" -> months ONLY -> "3" -> slip prompt ONCE
-        # -> slip photo -> key issued. The loop never re-appears.
-        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
-        self._text("SG")
-        self.assertNotIn("ဘယ်ဆာဗာလေး",
-                         " ".join(t for _c, t, _k in self.bot.sent))
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
-        self.assertIs(self.bot.sent[-1][2].get("reply_markup"),
-                      handlers.MONTHS_KB)
-        self.assertEqual(self._customer().get("expecting"), "months")
-        self.assertNotIn("2 လ (SG)",
-                         " ".join(t for _c, t, _k in self.bot.sent))
-        self._text("3")
-        self.assertIn("3 လ (SG) ယူမယ်နော်", self.bot.sent[-1][1])
-        self.assertEqual(self._plan_prompt_count(), 1)
-        self.assertTrue(self._customer().get("awaiting_slip"))
-        with mock.patch.object(handlers.panels, "issue_key",
-                               return_value=(True, FAKE_LINK, None)):
-            with mock.patch.object(handlers, "ocr_slip",
-                                   return_value=self._fresh_ocr()):
-                self._photo(SLIP)
-        self.assertEqual(len(self.st["issued_keys"]), 1)
-        self.assertEqual(self.st["issued_keys"][0]["server"], "SG")
-        self.assertEqual(self.st["issued_keys"][0]["months"], 3)
-        self.assertTrue(self.bot.pinned)
-        self._no_both_question()
-        # Flow flags AND the stored plan are cleared after the issue.
-        self.assertNotIn("months", self._customer())
-        self.assertNotIn("server", self._customer())
-        self._text("ကျေးဇူးပါ")
-        self.assertNotIn("slip လေး", self.bot.sent[-1][1])
-
-    def test_start_clears_stale_plan(self):
-        # A plan left over from an earlier flow is gone after /start:
-        # "JP" must ask months, never declare the old "2 လ (JP)".
-        cust = handlers._customer(self.st, self.user)
-        cust["months"] = 2
-        cust["server"] = "SG"
-        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
-        self.assertNotIn("months", self._customer())
-        self.assertNotIn("server", self._customer())
-        self._text("JP")
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
-        self.assertNotIn("2 လ (JP)",
-                         " ".join(t for _c, t, _k in self.bot.sent))
-        self._no_both_question()
-
-    def test_bare_myanmar_digit_months(self):
-        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
-        self._text("JP")
-        self._text("၃")
-        self.assertIn("3 လ (JP) ယူမယ်နော်", self.bot.sent[-1][1])
-        self.assertEqual(self._plan_prompt_count(), 1)
-
-    def test_server_then_months_text(self):
-        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
-        self._text("TH")
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
-        self._text("2 လ")
-        self.assertIn("2 လ (TH) ယူမယ်နော်", self.bot.sent[-1][1])
-        self.assertEqual(self._plan_prompt_count(), 1)
-
-    def test_server_button_without_months_asks_months(self):
-        # Tapping a server button with no months chosen in this flow
-        # must ask months — never silently default to 1 month.
-        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
-        q = self._callback("buy:s:SG")
-        self.assertEqual(len(q.edited), 1)
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", q.edited[0][0])
-        self.assertNotIn("ယူမယ်နော်", q.edited[0][0])
-        self.assertIs(q.edited[0][1].get("reply_markup"),
-                      handlers.MONTHS_KB)
-        self.assertEqual(self._customer().get("expecting"), "months")
-
-    @mock.patch.object(handlers.panels, "issue_key",
-                       return_value=(True, FAKE_LINK, None))
-    def test_held_slip_server_button_issues(self, _mock_issue):
-        # Slip first (2 months, 7,000 Ks) -> held, server asked ->
-        # tapping JP issues at once, no second slip request.
-        with mock.patch.object(handlers, "ocr_slip",
-                               return_value=self._fresh_ocr(7000)):
-            self._photo(SLIP)
-        self.assertIn("verified_slip", self._customer())
-        self._callback("buy:s:JP")
-        self.assertEqual(len(self.st["issued_keys"]), 1)
-        self.assertEqual(self.st["issued_keys"][0]["server"], "JP")
-        self.assertEqual(self.st["issued_keys"][0]["months"], 2)
-        self.assertNotIn("2 လ (JP) ယူမယ်နော်",
-                         " ".join(t for _c, t, _k in self.bot.sent))
-
-    def test_small_talk_with_held_slip_never_issues(self):
-        # Slip held + a STALE server in state + small talk must NOT
-        # issue a key on the stale server.
-        with mock.patch.object(handlers, "ocr_slip",
-                               return_value=self._fresh_ocr(7000)):
-            self._photo(SLIP)
-        self.assertIn("verified_slip", self._customer())
-        self._customer()["server"] = "SG"  # stale, from an old flow
-        self._text("ကြာလိုက်တာ")
-        self.assertEqual(len(self.st["issued_keys"]), 0)
-        self.assertFalse(any("<pre>" in t
-                             for _c, t, _k in self.bot.sent))
-        self.assertIn("ချက်ချင်း", self.bot.sent[-1][1])
-
-
-class TestAwaitingSlipAnswersFlow111(FlowTestCase):
-    """v1.1.1 — the user's 04:07-04:08 + 04:13 screenshots: the bot
-    was stuck in awaiting_slip (stale, from the earlier test
-    session) and answered EVERYTHING with "slip လေး ပို့ပေးနော် 🙏"
-    — even questions and accusations — and claimed a slip was being
-    checked when nothing was in flight."""
-
-    def _stale_awaiting(self):
-        cust = handlers._customer(self.st, self.user)
-        cust["months"] = 2
-        cust["server"] = "SG"
-        cust["awaiting_slip"] = True
-
-    def test_stale_awaiting_slip_conversation(self):
-        self._stale_awaiting()
-        self._text("ကီးဝယ်ချင်လို့")
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
-        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
-        self._text("ဘယ်လောက်လဲ")
-        self.assertIn("၄,၀၀၀", self.bot.sent[-1][1])
-        self.assertNotIn("slip", self.bot.sent[-1][1])
-        self._text("ဘာဆာဗာတွေရလဲ")
-        last = self.bot.sent[-1][1]
-        for srv in ("SG", "JP", "TH"):
-            self.assertIn(srv, last)
-        self.assertNotIn("slip", last)
-        self._text("SG လား")
-        recent = " ".join(t for _c, t, _k in self.bot.sent[-2:])
-        self.assertIn("SG ယူမယ်နော်", recent)
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", recent)
-        self._text("နေကောင်းလား")
-        self.assertIn("နေကောင်း", self.bot.sent[-1][1])
-        self.assertNotIn("slip", self.bot.sent[-1][1])
-        self._text("ဘာတွေလဲကွာ")
-        self.assertIn("တောင်းပန်ပါတယ်", self.bot.sent[-1][1])
-        self.assertNotIn("slip", self.bot.sent[-1][1])
-        self._text("ဟုတ်ကဲ့")
-        self.assertEqual(self.bot.sent[-1][1], "slip လေး ပို့ပေးနော် 🙏")
-
-    def test_scammer_and_swearing_replies(self):
-        self._stale_awaiting()
-        self._text("မင်းက လူလိမ်လား")
-        self.assertIn("မဟုတ်ပါဘူး", self.bot.sent[-1][1])
-        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
-        self._text("လီး slip လား")
-        self.assertIn("တောင်းပန်ပါတယ်", self.bot.sent[-1][1])
-        self.assertNotIn("စစ်ပေး", self.bot.sent[-1][1])
-        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
-
-    def test_troubleshooting_photo_is_not_a_slip(self):
-        # Bot asks for an app screenshot -> the photo IS that
-        # screenshot: acknowledge + keep troubleshooting (offer the
-        # swap), never ask for a payment slip.
-        self._text("ချိတ်မရဘူး")
-        self.assertIn("screenshot", self.bot.sent[-1][1])
-        self.assertTrue(self._customer().get("troubleshooting"))
-        app_shot = {"amount_ks": None, "date": None, "recipient": None,
-                    "raw_text": "Outline VPN Connected 452 MB",
-                    "confident": False, "qr_text": None,
-                    "qr_check": "none", "qr_date": None,
-                    "qr_date_mismatch": False, "qr_expired": False}
-        with mock.patch.object(handlers, "ocr_slip",
-                               return_value=app_shot):
-            self._photo(SLIP)
-        last = self.bot.sent[-1][1]
-        self.assertIn("screenshot လေး ရပါပြီဗျ", last)
-        self.assertIn("/change", last)
-        self.assertNotIn("slip", last)
-        self.assertEqual(len(self.st["pending_slips"]), 0)
 
 
 if __name__ == "__main__":
@@ -675,77 +439,6 @@ def _seed_credit(st, user_id=999001, tag="Tester__1_12_2026",
         "paid": False, "deleted": False})
 
 
-class TestSBHReplayV12(FlowTestCase):
-    """v1.2: Soe Tint's first purchase (SBH II, 2026-11-22),
-    anonymized — the full back-and-forth, not isolated phrases."""
-
-    @mock.patch.object(handlers.panels, "issue_key",
-                       return_value=(True, FAKE_LINK, None))
-    def test_soe_tint_first_purchase(self, _mock_issue):
-        self._text("outline key ဝယ်ချင်လို့ပါ ရလားဗျ")
-        self.assertTrue(any("ဘယ်နှစ်လယူမလဲ" in t
-                            for t in self._customer_texts()))
-        # "ဘာ VPN" asks what it IS — explanation first, never
-        # straight to the price list.
-        self._text("အေး ဘာ VPN နဲ့သုံးရတာလဲ")
-        reply = self._customer_texts()[-1]
-        self.assertIn("Outline", reply)
-        self.assertLess(reply.index("Outline"), reply.index("၄,၀၀၀"))
-        # Replacement policy: the Page takes responsibility.
-        self._text("ကီးသုံးမရတာ ဘာတာရှိရင် အသစ်လဲပေးလား တာဝန်ယူလား")
-        self.assertIn("လဲပေးပါ့မယ်", self._customer_texts()[-1])
-        # SG vs JP: recommend SG, offer a free swap if it does not suit.
-        self._text("SGနဲ့JPဘယ်ဒါပိုကောင်းလဲ")
-        reply = self._customer_texts()[-1]
-        self.assertIn("SG", reply)
-        self.assertIn("လဲပေး", reply)
-        # Name + server + months in one message -> key under that name.
-        self._text("KyawZaw SG 2 လစာ")
-        self.assertEqual(self._customer().get("key_name"), "KyawZaw")
-        self.assertTrue(any("2 လ (SG)" in t
-                            for t in self._customer_texts()))
-        with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(
-                                   7000,
-                                   raw_text="01002221110009998888")):
-            self._photo(SLIP)
-        self.assertEqual(len(self.st["issued_keys"]), 1)
-        self.assertTrue(
-            self.st["issued_keys"][0]["tag"].startswith("KyawZaw__"))
-        # First-time buyer gets the how-to (one message, steps in
-        # order) after the key, before the thank-you.
-        texts = self._customer_texts()
-        self.assertTrue(any("COPY CODE" in t for t in texts))
-        self.assertTrue(any("ကျေးဇူး" in t for t in texts))
-
-
-class TestTrialFirstSwapV12(FlowTestCase):
-    """v1.2: bought-customer swap — trial keys FIRST, ask which
-    server works, THEN swap (delete old first, same name/expiry,
-    GB = old - used, apologize)."""
-
-    def test_trial_first_then_swap_to_working_server(self):
-        _seed_issued_key(self.st)
-        self._text("ချိတ်မရဘူး")
-        self.assertIn("Disconnect", self._customer_texts()[-1])
-        # Second failure -> trial keys offered, not a straight swap.
-        self._text("ချိတ်မရဘူး")
-        self.assertTrue(any("<pre>" in t for _c, t, _k in self.bot.sent))
-        self.assertTrue(any("ဘယ်ဆာဗာ လိုင်းကောင်းလဲ" in t
-                            for t in self._customer_texts()))
-        self.assertTrue(self._customer().get("swap_trial"))
-        with mock.patch.object(handlers.panels, "find_customer_key",
-                               return_value=None), \
-            mock.patch.object(
-                handlers.panels, "swap_key",
-                return_value=(True, FAKE_LINK, "25_12_2026", None)):
-            self._text("JP ကောင်းတယ်")
-        self.assertTrue(any("အဆင်မပြေခဲ့တာ တောင်းပန်ပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
-        self.assertEqual(len(self.st["swaps"]), 1)
-        self.assertEqual(self.st["swaps"][0]["server_new"], "JP")
-
-
 class TestFraudAlertsV12(FlowTestCase):
     """v1.2: fraud slips get the rejection AND a /pending entry AND
     an immediate owner alert; identical alerts at most once an hour."""
@@ -785,74 +478,20 @@ class TestWrongSlipV12(FlowTestCase):
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=wrong):
             self._photo(SLIP)
-        self.assertTrue(any("slip မဟုတ်ဘူးဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Slip လေးက Key ဖိုး" in t
+                            for t in self._edited_texts()))
         self.assertEqual(len(self.st["pending_slips"]), 0)
         self.assertEqual(self._owner_texts(), [])
         self.assertFalse(self._customer().get("checking_slip"))
-
-
-class TestMultiKeyV12(FlowTestCase):
-    """v1.2: two keys in separate messages (SBH II, Khin Hnin Phyu)
-    are confirmed together; one combined payment goes MANUAL."""
-
-    def test_two_keys_one_payment_goes_manual(self):
-        self._text("AungKaw SG 3လစာ")
-        self.assertTrue(any("3 လ (SG)" in t
-                            for t in self._customer_texts()))
-        self._text("NayWin JP 1လစာ")
-        reply = self._customer_texts()[-1]
-        self.assertIn("AungKaw", reply)
-        self.assertIn("NayWin", reply)
-        self.assertIn("14,000", reply)
-        with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(14000, confident=False)):
-            self._photo(SLIP)
-        self.assertTrue(any("MULTI-KEY" in p.get("reason", "")
-                            for p in self.st["pending_slips"]))
-        self.assertTrue(any("ပိုင်ရှင်ကို စစ်ခိုင်းထားပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
-
-
-class TestJokeRefusalV12(FlowTestCase):
-    """v1.2 (SBH II): a refusal said with a laugh is a joke — light
-    reply, key kept. A real refusal deletes the key."""
-
-    def test_joke_keeps_key(self):
-        _seed_credit(self.st)
-        self._text("မပေးတော့ဘူးကြာ 😄")
-        self.assertTrue(any("စတာမှန်းသိပါတယ်နော်" in t
-                            for t in self._customer_texts()))
-        self.assertFalse(self.st["credit_queue"][0].get("deleted"))
-
-    def test_real_refusal_deletes_key(self):
-        _seed_credit(self.st)
-        with mock.patch.object(handlers.panels, "delete_on_server",
-                               return_value=True):
-            self._text("မယူတော့ဘူး")
-        self.assertTrue(self.st["credit_queue"][0].get("deleted"))
-        self.assertTrue(any("ပိတ်ပေးလိုက်ပါပြီဗျ" in t
-                            for t in self._customer_texts()))
-
-
-class TestDebtAskV12(FlowTestCase):
-    def test_debt_ask_itemized(self):
-        _seed_credit(self.st, tag="AungKaw__1_12_2026",
-                     server="SG", amount=10000)
-        _seed_credit(self.st, tag="NayWin__2_12_2026",
-                     server="JP", amount=4000)
-        self._text("အကြွေးဘယ်လောက်ပေးရမလဲ")
-        reply = self._customer_texts()[-1]
-        self.assertIn("14,000", reply)
-        self.assertIn("AungKaw__1_12_2026", reply)
 
 
 class TestFirstTimeHowToV12(FlowTestCase):
     @mock.patch.object(handlers.panels, "issue_key",
                        return_value=(True, FAKE_LINK, None))
     def test_first_time_gets_how_to(self, _mock_issue):
-        self._callback("buy:m:1")
         self._callback("buy:s:SG")
+        self._callback("buy:m:1")
+        self._callback("name:use")
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=_ocr(
                                    4000,
@@ -867,8 +506,9 @@ class TestFirstTimeHowToV12(FlowTestCase):
                        return_value=(True, FAKE_LINK, None))
     def test_repeat_buyer_no_how_to(self, _mock_issue):
         _seed_issued_key(self.st)
-        self._callback("buy:m:1")
         self._callback("buy:s:SG")
+        self._callback("buy:m:1")
+        self._callback("name:use")
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=_ocr(
                                    4000,
@@ -883,47 +523,12 @@ class TestGoesQuietV12(FlowTestCase):
     nothing more on its own after the ask-slip prompt."""
 
     def test_no_messages_without_input(self):
-        self._callback("buy:m:1")
         self._callback("buy:s:SG")
+        self._callback("buy:m:1")
+        self._callback("name:use")
         n = len(self.bot.sent)
         self.assertTrue(self._customer().get("awaiting_slip"))
         self.assertEqual(len(self.bot.sent), n)
-
-
-class TestCreditTomorrowV12(FlowTestCase):
-    @mock.patch.object(handlers.panels, "issue_key",
-                       return_value=(True, FAKE_LINK, None))
-    def test_credit_tomorrow_issues_at_once(self, _mock_issue):
-        self._text("နောက်နေ့ ငွေလွှဲမယ် ခု ကီးထုတ်ပေးပါ 1 လစာ")
-        self.assertTrue(any("ဘယ်ဆာဗာလေး" in t
-                            for t in self._customer_texts()))
-        self._text("SG")
-        self.assertEqual(len(self.st["issued_keys"]), 1)
-        self.assertEqual(len(self.st["credit_queue"]), 1)
-        self.assertEqual(self.st["credit_queue"][0]["amount_ks"], 4000)
-
-
-class TestKeyNameV12(FlowTestCase):
-    """v1.2 (SBH II): buying for someone else — the bot asks the
-    name, then issues the key under it."""
-
-    @mock.patch.object(handlers.panels, "issue_key",
-                       return_value=(True, FAKE_LINK, None))
-    def test_name_question_then_issue_under_that_name(self, _mock_issue):
-        self._text("မိန်းမအတွက် SG 1လ")
-        self.assertTrue(any("နာမည်" in t
-                            for t in self._customer_texts()))
-        self._text("NawWai")
-        self.assertTrue(any("1 လ (SG)" in t
-                            for t in self._customer_texts()))
-        self.assertEqual(self._customer().get("key_name"), "NawWai")
-        with mock.patch.object(handlers, "ocr_slip",
-                               return_value=_ocr(
-                                   4000,
-                                   raw_text="01004443332221110000")):
-            self._photo(SLIP)
-        self.assertTrue(
-            self.st["issued_keys"][0]["tag"].startswith("NawWai__"))
 
 
 class TestIssueFailureV12(FlowTestCase):
@@ -932,8 +537,9 @@ class TestIssueFailureV12(FlowTestCase):
     waits in /pending."""
 
     def test_issue_failure_alerts_owner_no_promise(self):
-        self._callback("buy:m:1")
         self._callback("buy:s:SG")
+        self._callback("buy:m:1")
+        self._callback("name:use")
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=_ocr(
                                    4000,
@@ -952,8 +558,9 @@ class TestIssueFailureV12(FlowTestCase):
 
 class TestNonPlanAmountV12(FlowTestCase):
     def test_non_plan_amount_alerts_owner(self):
-        self._callback("buy:m:1")
         self._callback("buy:s:SG")
+        self._callback("buy:m:1")
+        self._callback("name:use")
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=_ocr(4200, confident=False)):
             self._photo(SLIP)
@@ -979,7 +586,7 @@ class TestCheckingOkV12(FlowTestCase):
                             for t in self._owner_texts()))
         self._text("ကြာလိုက်တာ")
         self._text("ကြာလိုက်တာ")
-        self.assertIn("ပိုင်ရှင် ကိုယ်တိုင်", self._customer_texts()[-1])
+        self.assertIn("Slip လေး စစ်ဆေးနေတုန်း", self._customer_texts()[-1])
         owner = FakeUser(uid=OWNER_ID, first_name="Owner")
         msg = FakeMessage(text="/ok 1 SG 3")
         upd = FakeUpdate(owner, msg)
@@ -1078,8 +685,9 @@ class TestOkCommandV12(FlowTestCase):
 
 
 class TestCheckingBreakoutV12(FlowTestCase):
-    """v1.2 (user 2026-12-03 04:38): checking must be escapable —
-    a fresh 'ဝယ်မယ်' starts a fresh buy flow."""
+    """v1.3.0: checking is escapable via the Menu — tapping Buy
+    starts a fresh structured buy flow; the checked slip stays in
+    /pending for the owner's /ok."""
 
     def test_buy_breaks_out_of_checking(self):
         with mock.patch.object(handlers, "ocr_slip", return_value=_ocr(
@@ -1087,149 +695,14 @@ class TestCheckingBreakoutV12(FlowTestCase):
                 raw_text="4,000.00 Ks")):
             self._photo(SLIP)
         self.assertTrue(self._customer().get("checking_slip"))
-        self._text("ဝယ်မယ်")
-        self.assertFalse(self._customer().get("checking_slip"))
-        self.assertTrue(any("ဘယ်နှစ်လယူမလဲ" in t
-                            for t in self._customer_texts()))
-        self._text("SG")
-        self.assertTrue(any("ဘယ်နှစ်လယူမလဲ" in t
-                            for t in self._customer_texts()))
-        self._text("3")
-        self.assertTrue(any("3 လ (SG)" in t
-                            for t in self._customer_texts()))
-        # The checked slip still waits in /pending for the owner's /ok.
+        q = self._callback("menu:buy")
+        self.assertTrue(any("Server လေး" in t for t, _k in q.edited))
+        self._callback("buy:s:SG")
+        self._callback("buy:m:3")
+        q = self._callback("name:use")
+        self.assertTrue(any("Slip ပုံလေး ပို့ပေးပါဗျ" in t for t, _k in q.edited))
+        self.assertTrue(self._customer().get("awaiting_slip"))
         self.assertEqual(len(self.st["pending_slips"]), 1)
-
-
-class TestCheckingQuestionsV12(FlowTestCase):
-    """v1.2 (user 2026-12-03 04:36): the checking gate must not
-    swallow real questions — how-to, GB and free-trial answers."""
-
-    def _enter_checking(self):
-        with mock.patch.object(handlers, "ocr_slip", return_value=_ocr(
-                4000, recipient=None, confident=False,
-                raw_text="4,000.00 Ks")):
-            self._photo(SLIP)
-        self.assertTrue(self._customer().get("checking_slip"))
-
-    def test_how_to_use_answered_while_checking(self):
-        self._enter_checking()
-        self._text("ဘယ်လိုသုံးရတာလဲ")
-        self.assertIn("CONNECT", self._customer_texts()[-1])
-        self.assertTrue(self._customer().get("checking_slip"))
-
-    def test_gb_question_answered_while_checking(self):
-        self._enter_checking()
-        self._text("GB လိုလား")
-        self.assertIn("400GB", self._customer_texts()[-1])
-        self.assertTrue(self._customer().get("checking_slip"))
-
-    def test_free_question_answered_while_checking(self):
-        self._enter_checking()
-        self._text("Free လား")
-        self.assertIn("အစမ်း", self._customer_texts()[-1])
-        self.assertTrue(self._customer().get("checking_slip"))
-
-
-class TestGibberishV12(FlowTestCase):
-    """v1.2 (user 2026-12-03 04:36): gibberish gets a short, varied
-    fallback — never the slip nudge, never the checking line, never
-    the months/server interrogation."""
-
-    def test_gibberish_fresh_gets_varied_fallback(self):
-        # v1.2.4 (user 2026-12-03 18:30, live test "ထမ"): the
-        # rotating fallback is replaced by the user's exact wording
-        # — gibberish gets the SAME reply every time.
-        self._text("Jjg")
-        first = self._customer_texts()[-1]
-        self.assertIn("ဝယ်မလား", first)
-        self._text("okhff")
-        second = self._customer_texts()[-1]
-        self.assertEqual(second, first)
-        for t in (first, second):
-            self.assertNotIn("slip လေး ပို့ပေးနော်", t)
-            self.assertNotIn("စစ်နေတုန်း", t)
-            self.assertNotIn("ဘယ်နှစ်လယူမလဲ", t)
-
-    def test_gibberish_while_awaiting_steers_to_plan(self):
-        # v1.2.1: gibberish while a slip is awaited must NOT declare
-        # the stored plan (the old test asserted "1 လ (SG)" here —
-        # that is the stale-plan bug from the 05:16 live test, where
-        # a plain "တာတာပါ" got "3 လ (SG) ယူမယ်နော်"). The rotating
-        # fallback answers instead; the plan is never declared.
-        self._callback("buy:m:1")
-        self._callback("buy:s:SG")
-        self._text("ငါမျိုး")
-        reply = self._customer_texts()[-1]
-        self.assertNotIn("1 လ (SG)", reply)
-        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", reply)
-        self._text("တတပြီ")
-        reply = self._customer_texts()[-1]
-        self.assertNotIn("1 လ (SG)", reply)
-        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", reply)
-
-    def test_korea_gets_server_only_answer(self):
-        self._callback("buy:m:1")
-        self._callback("buy:s:SG")
-        self._text("korea")
-        reply = self._customer_texts()[-1]
-        self.assertIn("SG / JP / TH", reply)
-        self.assertIn("မရှိပါဘူးဗျ", reply)
-        self.assertNotIn("slip လေး ပို့ပေးနော်", reply)
-
-    def test_us_gets_server_only_answer(self):
-        # v1.2.3 (live test 2026-12-03 05:57): a bare "US" got the
-        # generic fallback; user 2026-12-03 05:59 — SG/JP/TH ပဲရတယ်.
-        self._text("US")
-        reply = self._customer_texts()[-1]
-        self.assertIn("SG / JP / TH", reply)
-        self.assertIn("မရှိပါဘူးဗျ", reply)
-        self.assertIn("အမေရိက", reply)
-
-    def test_referral_gets_thank_you(self):
-        # v1.2.3 (live test 2026-12-03 05:56).
-        self._text("သူငယ်ချင်းတွေကို လမ်းညွှန်ပေးလိုက်ပါမယ်")
-        reply = self._customer_texts()[-1]
-        self.assertIn("ကျေးဇူးတင်ပါတယ်", reply)
-        self.assertNotIn("ဝယ်ချင်တာလား", reply)
-
-    def test_already_told_gets_repeat_ask(self):
-        # v1.2.3 (Koko Aung 2026-12-01 23:08).
-        self._text("ပြောထားတယ်လေ")
-        reply = self._customer_texts()[-1]
-        self.assertIn("ပြန်ပြောပေး", reply)
-        self.assertNotIn("slip လေး", reply)
-
-    def test_renew_flow_asks_months_server_slip(self):
-        # v1.2.3 (Gloria 2026-12-02): renewal mirrors the buy flow.
-        # (ask_months / ask_server also send a keyboard prompt after
-        # the reply, so check across all sent texts, not just last.)
-        self._text("သက်တမ်းထပ်တိုးချင်လို့ပါ")
-        self.assertTrue(any("တိုးမလဲ" in t
-                            for t in self._customer_texts()))
-        self._text("3")
-        self.assertTrue(any("SG" in t for t in self._customer_texts()))
-        self._text("SG")
-        reply = self._customer_texts()[-1]
-        self.assertIn("slip လေး", reply)
-
-    def test_app_ask_flow(self):
-        # v1.2.3 (Kk Kk 2026-12-02).
-        self._text("ဘယ် app နဲ့ သုံးရမလဲ")
-        reply = self._customer_texts()[-1]
-        self.assertIn("Outline VPN", reply)
-
-    def test_same_code_ask_flow(self):
-        # v1.2.3 (H Mk 2026-12-03 05:00).
-        self._text("Code က အဲ့ code ပဲဆက်သုံးရမှာလား")
-        reply = self._customer_texts()[-1]
-        self.assertIn("code အသစ်", reply)
-
-    def test_xnxx_fresh_gets_fallback(self):
-        self._text("xnxx")
-        reply = self._customer_texts()[-1]
-        self.assertIn("ဝယ်မလား", reply)
-        self.assertNotIn("slip လေး ပို့ပေးနော်", reply)
 
 
 class TestPhotoGateV12(FlowTestCase):
@@ -1243,8 +716,8 @@ class TestPhotoGateV12(FlowTestCase):
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=chat_ocr):
             self._photo(SLIP)
-        self.assertTrue(any("slip ပုံမဟုတ်ဘူးဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Slip ပုံလေး မဟုတ်ဘူး" in t
+                            for t in self._edited_texts()))
         self.assertEqual(len(self.st["pending_slips"]), 0)
         self.assertFalse(self._customer().get("checking_slip"))
 
@@ -1254,8 +727,8 @@ class TestPhotoGateV12(FlowTestCase):
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=empty):
             self._photo(SLIP)
-        self.assertTrue(any("slip ပုံမဟုတ်ဘူးဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Slip ပုံလေး မဟုတ်ဘူး" in t
+                            for t in self._edited_texts()))
         self.assertEqual(len(self.st["pending_slips"]), 0)
 
 
@@ -1279,7 +752,7 @@ class TestPendingJobV12(FlowTestCase):
         asyncio.run(handlers.pending_job(self.ctx))
         self.assertFalse(self._customer().get("checking_slip"))
         self.assertTrue(self._customer().get("pending_owner"))
-        self.assertTrue(any("ပိုင်ရှင် ကိုယ်တိုင်" in t
+        self.assertTrue(any("Admin ကိုယ်တိုင်" in t
                             for t in self._customer_texts()))
         self.assertTrue(self.st["pending_slips"][0].get("renotified"))
         self.assertTrue(any("၁၀ မိနစ်ကျော်" in t
@@ -1320,62 +793,6 @@ class TestUsernameV12(FlowTestCase):
                             for cap in self._owner_photo_captions()))
 
 
-class TestStalePlanV121(FlowTestCase):
-    """v1.2.1: months/server the customer did not state in THIS
-    conversation are never declared — not from a farewell, not
-    from a credit question, not from a stale server tap."""
-
-    def _stale_plan(self, months, server):
-        cust = handlers._customer(self.st, self.user)
-        cust["months"] = months
-        cust["server"] = server
-        return cust
-
-    def test_farewell_with_stored_plan_never_declares(self):
-        # Live bug (a): "တာတာပါ" after failed /ok attempts declared
-        # "3 လ (SG) ယူမယ်နော်" from the owner's /ok args.
-        cust = self._stale_plan(3, "SG")
-        cust["awaiting_slip"] = True
-        cust["verified_slip"] = {
-            "ocr": {"amount_ks": 10000, "date": "02/12/2026",
-                    "recipient": "U Aung Hein Soe"},
-            "months": 3}
-        self._text("တာတာပါ")
-        full = " ".join(self._customer_texts())
-        self.assertNotIn("3 လ (SG) ယူမယ်နော်", full)
-        self.assertNotIn("slip လေး ပို့ပေးပါဗျ", full)
-
-    def test_credit_question_with_stale_plan_asks_months_only(self):
-        # Live bug (b): "အကြွေးရလား" must ask months/server — never
-        # declare the stale "2 လ (SG)" or payment details.
-        self._stale_plan(2, "SG")
-        self._text("အကြွေးရလား")
-        full = " ".join(self._customer_texts())
-        self.assertIn("ဘယ်ဆာဗာလေး ယူမလဲ", full)
-        self.assertNotIn("2 လ (SG) ယူမယ်နော်", full)
-        self.assertNotIn("ငွေလွှဲရန်", full)
-
-    def test_fresh_taps_still_declare_plan(self):
-        # Positive control: buy:m:2 -> buy:s:SG still declares
-        # "2 လ (SG)" + payment details.
-        self._callback("buy:m:2")
-        q = self._callback("buy:s:SG")
-        self.assertEqual(len(q.edited), 1)
-        self.assertIn("2 လ (SG) ယူမယ်နော်", q.edited[0][0])
-        self.assertIn("ငွေလွှဲရန်", q.edited[0][0])
-
-    def test_stale_months_tap_asks_months_only(self):
-        # months=2 stamped 31 minutes ago (stale) + SG tap: ask
-        # months, never declare the plan.
-        cust = self._stale_plan(2, "SG")
-        cust["months_ms"] = (int(now_mm().timestamp() * 1000)
-                             - 31 * 60 * 1000)
-        cust["expecting"] = "server"
-        q = self._callback("buy:s:SG")
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", q.edited[0][0])
-        self.assertNotIn("2 လ (SG) ယူမယ်နော်", q.edited[0][0])
-
-
 # ================================================================ v1.2.9
 class TestDuplicateSlipV129(FlowTestCase):
     """v1.2.9 — duplicate-slip fraud hole, live-proven 2026-12-03
@@ -1391,8 +808,9 @@ class TestDuplicateSlipV129(FlowTestCase):
     def test_seeded_manual_txn_rejected(self, _mock_issue):
         # (a) A Dec 3 manual txn from the seed file is rejected on
         # first sight — no key, exact reason, /pending + alert.
-        self._callback("buy:m:3")
         self._callback("buy:s:SG")
+        self._callback("buy:m:3")
+        self._callback("name:use")
         with mock.patch.object(handlers, "ocr_slip", return_value=_ocr(
                 10000, raw_text="01004354071028280707")):
             self._photo(SLIP)
@@ -1412,8 +830,9 @@ class TestDuplicateSlipV129(FlowTestCase):
         # (b) A fresh txn issues once, is recorded, and the SAME slip
         # sent again is rejected — no second key.
         fresh = "01009998887776665555"
-        self._callback("buy:m:3")
         self._callback("buy:s:SG")
+        self._callback("buy:m:3")
+        self._callback("name:use")
         ocr = _ocr(10000, raw_text=fresh)
         with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
             self._photo(SLIP)
@@ -1448,8 +867,9 @@ class TestDuplicateSlipV129(FlowTestCase):
         self.assertEqual(len(self.st["issued_keys"]), 0)
         self.assertNotIn("verified_slip", self._customer())
         self.assertEqual(len(self.st["pending_slips"]), 1)
-        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Admin ကိုယ်တိုင်" in t
+                            and "စစ်ဆေးနေပါတယ်" in t
+                            for t in self._edited_texts()))
         self.assertTrue(any("🔴 ထူးခြားချက်" in t
                             for t in self._owner_texts()))
         self.assertTrue(any("NO TXN" in (cap or "")
@@ -1477,63 +897,6 @@ class TestDuplicateSlipV129(FlowTestCase):
 
 
 # ================================================================ v1.2.10
-class TestPaymentAckV1210(FlowTestCase):
-    """v1.2.10 — payment questions + bare acks + mid-flow AI
-    failure, live 2026-12-03 23:16-23:17. All rule-based: no AI
-    call is made for a payment question or a bare ack, and a
-    mid-flow AI failure never yields the generic fallback."""
-
-    def test_payment_question_mid_flow_no_ai_call(self):
-        # (b) The exact live case: "ကီးဝယ်မယ်" then
-        # "ဘာနဲ့ငွေပို့ရမလဲ" — payment details first, pending
-        # months question re-asked once, state kept, no AI call.
-        handlers._customer(self.st, self.user)["expecting"] = "months"
-        with _no_gemini():
-            self._text("ဘာနဲ့ငွေပို့ရမလဲ")
-        self.assertIn("09763423467", self.bot.sent[-2][1])
-        self.assertIn("09668560403", self.bot.sent[-2][1])
-        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ",
-                         " ".join(t for _c, t, _k in self.bot.sent))
-        self.assertEqual(self._customer().get("expecting"), "months")
-
-    def test_payment_question_standalone_no_ai_call(self):
-        # (a) Standalone payment question: payment details, no AI.
-        with _no_gemini():
-            self._text("ဘာနဲ့ငွေပို့ရမလဲ")
-        self.assertIn("09763423467", self.bot.sent[-1][1])
-        self.assertIn("09668560403", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", self.bot.sent[-1][1])
-
-    def test_bare_ae_gets_ack_no_ai_call(self):
-        # (c) A bare "အေး": short ack, no AI call, no fallback,
-        # no buy-flow trigger.
-        with _no_gemini():
-            self._text("အေး")
-        self.assertEqual(len(self.bot.sent), 1)
-        reply = self.bot.sent[0][1]
-        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ", reply)
-        self.assertNotIn("ဘယ်နှစ်လယူမလဲနော်", reply)
-        self.assertNotIn("ဆာဗာလေး", reply)
-        self.assertLess(len(reply), 30)
-
-    def test_payment_while_waiting_answered_no_reask(self):
-        # A payment question while a slip is being checked: the
-        # payment details are answered, the pending buy question
-        # is NOT re-asked, the waiting state is untouched.
-        cust = handlers._customer(self.st, self.user)
-        cust["checking_slip"] = True
-        update = self._update("ဘာနဲ့ငွေပို့ရမလဲ")
-        with _no_gemini():
-            answered = asyncio.run(handlers._answer_while_waiting(
-                update, self.ctx, self.st, self.user, cust,
-                {"payment_methods"}, "ဘာနဲ့ငွေပို့ရမလဲ",
-                None, None, None, None))
-        self.assertTrue(answered)
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("09763423467", self.bot.sent[0][1])
-        self.assertIn("09668560403", self.bot.sent[0][1])
-        self.assertTrue(cust.get("checking_slip"))
 
 
 FRAGMENT_SLIP = os.path.join(HERE, "test_slip_screenshot_fragment.jpg")
@@ -1584,8 +947,9 @@ class TestFragmentedTxnV1211(FlowTestCase):
         self.assertTrue(any("NEAR-MATCH TXN" in (cap or "")
                             and self.KNOWN_TXN in (cap or "")
                             for cap in self._owner_photo_captions()))
-        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Admin ကိုယ်တိုင်" in t
+                            and "စစ်ဆေးနေပါတယ်" in t
+                            for t in self._edited_texts()))
 
     def test_fragments_only_fresh_txn_escalates_never_issues(self):
         # (c) Fragments only, of a FRESH txn (not in the seed) — on
@@ -1623,8 +987,9 @@ class TestFragmentedTxnV1211(FlowTestCase):
         # (d) A fresh valid slip issues once — and the txn recorded
         # on the issued key is the COMPLETE one, never an OCR
         # fragment.
-        self._callback("buy:m:3")
         self._callback("buy:s:SG")
+        self._callback("buy:m:3")
+        self._callback("name:use")
         fresh_ocr = {"amount_ks": 10000, "date": "03/12/2026",
                      "recipient": "U Aung Hein Soe",
                      "raw_text": "01009998887776665555",
@@ -1638,115 +1003,6 @@ class TestFragmentedTxnV1211(FlowTestCase):
         self.assertEqual(self.st["issued_keys"][0].get("txn"),
                          "01009998887776665555")
         self.assertEqual(len(self.st["pending_slips"]), 0)
-
-
-class TestPayShorthandV1211(FlowTestCase):
-    """v1.2.11 (live 2026-12-03 23:31): "ဖေး" (pay shorthand) and a
-    bare "နံပါတ်" bypassed the payment rule and got a vague AI
-    deflection / the fallback instead of the numbers. A payment
-    question is a rule — it must NEVER fall to AI."""
-
-    def test_fay_and_pay_get_numbers_no_ai(self):
-        for text in ("ဖေး", "pay", "နံပါတ်ပေးပါ"):
-            with self.subTest(text=text):
-                self.bot.sent.clear()
-                with _no_gemini():
-                    self._text(text)
-                self.assertTrue(any("09763423467" in t
-                                    and "09668560403" in t
-                                    for t in self._customer_texts()))
-                self.assertFalse(any("နားမလည်လို့ပါခင်ဗျာ" in t
-                                     for t in self._customer_texts()))
-
-
-class TestTrialBotChatV1211(FlowTestCase):
-    """v1.2.11 (live 2026-12-03 23:32): "အစမ်းကီးပေးပါ" got
-    "အပေါ်က auto-reply စာထဲမှာ ပါပါတယ်" — WRONG, this chat
-    (@KHP_Sales_Bot) has NO auto-reply. The bot serves its OWN
-    trial keys directly. And "auto reply စာမတွေ့ဘူး" got the generic
-    fallback — a "can't find X" is a request for X itself."""
-
-    def test_trial_ask_serves_own_trial_keys(self):
-        with _no_gemini():
-            self._text("အစမ်းကီးပေးပါ")
-        # An actual trial key/link is served (one-tap code blocks).
-        self.assertTrue(any("ss://" in t
-                            for t in self._customer_texts()))
-        # Never a pointer to an auto-reply that does not exist here.
-        self.assertFalse(any("auto-reply" in t or "auto reply" in t
-                             for t in self._customer_texts()))
-
-    def test_cant_find_auto_reply_serves_trial_keys(self):
-        with _no_gemini():
-            self._text("auto reply စာမတွေ့ဘူး")
-        self.assertTrue(any("ss://" in t
-                            for t in self._customer_texts()))
-        self.assertFalse(any("နားမလည်လို့ပါခင်ဗျာ" in t
-                             for t in self._customer_texts()))
-        self.assertFalse(any("auto-reply" in t or "auto reply" in t
-                             for t in self._customer_texts()))
-
-
-class TestGeminiRemovedV1212(FlowTestCase):
-    """v1.2.12 (user order 2026-12-04 ~01:05: "Gemini ဖြုတ်ပေးတော့"):
-    the AI talk layer is GONE. No code path may call Gemini — the
-    _no_gemini() tripwire fails the test if any HTTP call to
-    generativelanguage.googleapis.com is attempted. Pure rules only:
-    an unknown message gets the dictated fallback verbatim, and an
-    off-topic message mid-buy gets a brief ack + the pending
-    question re-asked once, state kept."""
-
-    DICTATED = ("ဟုတ် အစ်ကို/အစ်မ ပြောတာကို နားမလည်လို့ပါခင်ဗျာ။ "
-                "ကီးလေး ဝယ်မလား၊ စမ်းသုံးကြည့်မလား၊ ဒါမှမဟုတ် "
-                "တစ်ခုခုသိချင်တာရှိရင်လည်း အားမနာတမ်း "
-                "မေးလို့ရပါတယ်ခင်ဗျ။")
-
-    def test_unknown_gets_dictated_fallback_no_gemini(self):
-        # (a) Pure unknown, no pending question: the dictated
-        # wording EXACTLY — no Gemini call, no other text.
-        with _no_gemini():
-            self._text("မိုးရွာနေလား")
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertEqual(self.bot.sent[0][1], self.DICTATED)
-
-    def test_mid_flow_off_topic_ack_and_reask_no_gemini(self):
-        # (b) Off-topic while months is pending: brief ack, then
-        # the pending question ONCE — never the fallback, state
-        # kept, no Gemini call.
-        handlers._customer(self.st, self.user)["expecting"] = "months"
-        with _no_gemini():
-            self._text("မိုးရွာနေလား")
-        self.assertEqual(len(self.bot.sent), 2)
-        self.assertEqual(self.bot.sent[0][1], "ဟုတ်ကဲ့ဗျ 😊")
-        self.assertIn("ဘယ်နှစ်လယူမလဲနော်", self.bot.sent[1][1])
-        self.assertNotIn("နားမလည်လို့ပါခင်ဗျာ",
-                         " ".join(t for _c, t, _k in self.bot.sent))
-        self.assertEqual(self._customer().get("expecting"), "months")
-
-    def test_unknown_while_waiting_gets_fallback_no_gemini(self):
-        # (c) Pure unknown while a slip is being checked: the
-        # dictated fallback, waiting state untouched, no Gemini.
-        cust = handlers._customer(self.st, self.user)
-        cust["checking_slip"] = True
-        update = self._update("မိုးရွာနေလား")
-        with _no_gemini():
-            answered = asyncio.run(handlers._answer_while_waiting(
-                update, self.ctx, self.st, self.user, cust,
-                {"unknown"}, "မိုးရွာနေလား",
-                None, None, None, None))
-        self.assertTrue(answered)
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertEqual(self.bot.sent[0][1], self.DICTATED)
-        self.assertTrue(cust.get("checking_slip"))
-
-    def test_ai_talk_module_gone(self):
-        # (d) The module itself is deleted — no code path can call
-        # it, and handlers no longer expose the AI helpers.
-        with self.assertRaises(ImportError):
-            import bot.ai_talk  # noqa: F401
-        self.assertFalse(hasattr(handlers, "ai_reply"))
-        self.assertFalse(hasattr(handlers, "_ai_answer"))
-        self.assertFalse(hasattr(handlers, "_ai_answer_or_none"))
 
 
 class TestVersionCommandV1212(FlowTestCase):
@@ -1763,7 +1019,7 @@ class TestVersionCommandV1212(FlowTestCase):
         self._run_version(FakeUser(uid=OWNER_ID, first_name="Owner"))
         self.assertEqual(len(self.bot.sent), 1)
         reply = self.bot.sent[0][1]
-        self.assertIn("v1.2.18", reply)
+        self.assertIn("v1.3.0", reply)
         self.assertIn("seed txns: 148", reply)
         self.assertIn("runtime txns: 124", reply)
         self.assertIn("state ထဲ ထုတ်ပြီးသား ကီး: 0", reply)
@@ -1904,8 +1160,9 @@ class TestVerdictAlwaysV1212(FlowTestCase):
     def test_near_match_gets_checking_then_pending(self):
         ocr = _ocr(10000, raw_text="01004354071028280708")
         self._photo_with_ocr(ocr)
-        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Admin ကိုယ်တိုင်" in t
+                            and "စစ်ဆေးနေပါတယ်" in t
+                            for t in self._edited_texts()))
         self.assertEqual(len(self.st["pending_slips"]), 1)
 
     def test_no_txn_gets_checking_then_pending(self):
@@ -1913,15 +1170,17 @@ class TestVerdictAlwaysV1212(FlowTestCase):
         # reconstructed into the whole txn by v1.2.13 line-joining).
         ocr = _ocr(10000, raw_text="0100999888\n7777666555")
         self._photo_with_ocr(ocr)
-        self.assertTrue(any("စစ်ပေးနေပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Admin ကိုယ်တိုင်" in t
+                            and "စစ်ဆေးနေပါတယ်" in t
+                            for t in self._edited_texts()))
         self.assertEqual(len(self.st["pending_slips"]), 1)
 
     @mock.patch.object(handlers.panels, "issue_key",
                        return_value=(True, FAKE_LINK, None))
     def test_fresh_slip_gets_key(self, _mock_issue):
-        self._callback("buy:m:3")
         self._callback("buy:s:SG")
+        self._callback("buy:m:3")
+        self._callback("name:use")
         ocr = _ocr(10000, raw_text="01009998887776665555")
         self._photo_with_ocr(ocr)
         self.assertTrue(any("<pre>" in t and "ss://" in t
@@ -1959,8 +1218,9 @@ class TestV1213(FlowTestCase):
         with mock.patch.object(handlers, "ocr_slip",
                                return_value=ocr):
             self._photo(SLIP)
-        self.assertTrue(any("ပိုင်ရှင် ကိုယ်တိုင် စစ်ပေးနေပါတယ်ဗျ" in t
-                            for t in self._customer_texts()))
+        self.assertTrue(any("Admin ကိုယ်တိုင်" in t
+                            and "စစ်ဆေးနေပါတယ်" in t
+                            for t in self._edited_texts()))
         self.assertFalse(any("ရတာနဲ့ ကီးလေး ပို့ပေးပါ့မယ်" in t
                              for t in self._customer_texts()))
         caps = [c or "" for c in self._owner_photo_captions()]
@@ -2024,157 +1284,180 @@ class TestV1213(FlowTestCase):
         self.assertTrue(any("မထုတ်ဘူးလို့ ပြောလိုက်ပြီဗျ" in t
                             for t in self._owner_texts()))
 
-class TestCreditDurationLatePayV1214(FlowTestCase):
-    """v1.2.14, live 2026-12-04 01:42: a credit buyer asked
-    "အကြွေးတလအထိရတာလား" and the bot started a sale; then
-    "လကုန်မှပေးမယ်" and the bot accepted month-end. Credit is
-    3 days max — the question gets the policy, a late date is
-    declined, and the credit thank-you names the deadline."""
 
-    def test_duration_question_answers_policy_not_sale(self):
-        self._text("အကြွေးတလအထိရတာလား")
-        reply = self._customer_texts()[-1]
-        self.assertIn("၃ ရက်", reply)
-        self.assertNotIn("ယူမယ်နော်", reply)
-        self.assertNotIn("SG လား", reply)
-        # No server buttons: reply_only sends no keyboard.
-        self.assertTrue(all(k.get("reply_markup") is None
-                            for _c, _t, k in self.bot.sent))
-        # A question must never arm a later credit issue.
-        self.assertFalse(self._customer().get("wants_credit"))
+# ================================================================ v1.3.0
+class TestBotStyleV130(FlowTestCase):
+    """v1.3.0 (user order 2026-12-19): bot-style Menu + Command
+    selling. No human-like free-text conversation."""
 
-    def test_duration_question_digit_form(self):
-        self._text("အကြွေး ၁ လအထိရတာလား")
-        reply = self._customer_texts()[-1]
-        self.assertIn("၃ ရက်", reply)
-        self.assertNotIn("ယူမယ်နော်", reply)
-        self.assertFalse(self._customer().get("wants_credit"))
+    def test_main_menu_labels(self):
+        labels = [b.text for row in handlers.MAIN_MENU.inline_keyboard
+                  for b in row]
+        self.assertEqual(labels, [
+            "🛒 Key ဝယ်မယ်", "🔄 သက်တမ်းတိုးမယ်",
+            "🔑 ကျွန်တော့်ကီး", "🔀 Server ပြောင်းမယ်",
+            "🎁 အစမ်းကီး (Trial)", "💰 ဈေးနှုန်း+ငွေလွှဲနံပါတ်",
+            "❓ အကူအညီ (Admin ဆက်သွယ်ရန်)"])
 
-    def test_late_pay_declined_with_deadline(self):
-        _seed_credit(self.st)
-        e = self.st["credit_queue"][0]
-        # Fixed deadline so the reply's date is exact.
-        import datetime as _dt
-        day3 = _dt.datetime(2026, 12, 7, 10, 0, tzinfo=sales_core.MM)
-        e["day3_ms"] = int(day3.timestamp() * 1000)
-        self._text("လကုန်မှပေးမယ်")
-        reply = self._customer_texts()[-1]
-        self.assertIn("၃ ရက်", reply)
-        self.assertIn("07/12/2026", reply)
-        self.assertIn("မရဘူးနော်", reply)
-        self.assertNotIn("ရပါတယ်နော်", reply)
-        self.assertNotIn("လွှဲပေးလိုက်ပါနော်", reply)
-        self.assertFalse(self._customer().get("wants_credit"))
+    def test_customer_commands_no_owner_commands(self):
+        cmds = [c.command for c in handlers.CUSTOMER_COMMANDS]
+        self.assertEqual(cmds, ["start", "menu", "buy", "renew",
+                                "mykeys", "change", "trial", "help"])
+        owner = [c.command for c in handlers.OWNER_COMMANDS]
+        self.assertIn("sales", owner)
+        self.assertIn("pending", owner)
 
-    @mock.patch.object(handlers.panels, "issue_key",
-                       return_value=(True, FAKE_LINK, None))
-    def test_credit_issue_records_deadline(self, _mock_issue):
-        self._text("နောက်နေ့ ငွေလွှဲမယ် ခု ကီးထုတ်ပေးပါ SG 1 လစာ")
-        self.assertEqual(len(self.st["credit_queue"]), 1)
-        e = self.st["credit_queue"][0]
-        self.assertEqual(e["buyer_user_id"], self.user.id)
-        self.assertEqual(e["server"], "SG")
-        self.assertEqual(e["amount_ks"], 4000)
-        # Deadline is exactly issue + 3 days — one instant for the
-        # message and the tracker, never two now_mm() calls.
-        self.assertEqual(e["day3_ms"] - e["issued_ms"],
-                         3 * 24 * 3600 * 1000)
-        self.assertEqual(e["day2_ms"] - e["issued_ms"],
-                         2 * 24 * 3600 * 1000)
-        self.assertEqual(e["day1_ms"] - e["issued_ms"],
-                         1 * 24 * 3600 * 1000)
-        self.assertFalse(e.get("paid"))
-        self.assertFalse(e.get("deleted"))
-        texts = self._customer_texts()
-        self.assertTrue(any("၃ ရက်အတွင်း" in t for t in texts))
-        self.assertTrue(any("နောက်ဆုံးထား" in t for t in texts))
-        self.assertFalse(any("အဆင်ပြေတဲ့အချိန်မှ" in t for t in texts))
+    def test_free_text_gets_one_menu_message(self):
+        self._text("မင်္ဂလာပါ Key ဝယ်ချင်လို့ပါ")
+        self.assertEqual(len(self.bot.sent), 1)
+        _chat, text, kwargs = self.bot.sent[0]
+        self.assertIn("Menu လေးကနေ", text)
+        self.assertIs(kwargs.get("reply_markup"), handlers.MAIN_MENU)
 
-    @mock.patch.object(handlers.panels, "issue_key",
-                       return_value=(True, FAKE_LINK, None))
-    def test_paid_slip_marks_credit_paid(self, _mock_issue):
-        # A credit customer who pays must never be day-3 deleted:
-        # the paid slip settles the matching credit entry.
-        _seed_credit(self.st)  # amount 4000
-        self._callback("buy:m:1")
+    def test_start_is_menu_only(self):
+        asyncio.run(handlers.cmd_start(self._update("/start"), self.ctx))
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("Menu လေးကနေ", self.bot.sent[0][1])
+        self.assertNotIn("<pre>", self.bot.sent[0][1])
+
+    def test_buy_flow_server_months_name_payment(self):
+        q = self._callback("menu:buy")
+        self.assertIn("Server လေး", q.edited[-1][0])
+        q = self._callback("buy:s:JP")
+        self.assertIn("သက်တမ်း", q.edited[-1][0])
+        q = self._callback("buy:m:2")
+        self.assertIn("Key နာမည်", q.edited[-1][0])
+        # Typed English name completes the step.
+        self._text("AungAung")
+        self.assertEqual(self._customer().get("key_name"), "AungAung")
+        self.assertTrue(self._customer().get("awaiting_slip"))
+        last = self._customer_texts()[-1]
+        self.assertIn("JP — 2 လ", last)
+        self.assertIn("7,000 ကျပ်", last)
+        self.assertIn("KPay", last)
+        self.assertIn("Wave", last)
+        self.assertIn("Slip ပုံလေး ပို့ပေးပါဗျ", last)
+
+    def test_buy_back_and_cancel(self):
+        self._callback("menu:buy")
         self._callback("buy:s:SG")
-        with mock.patch.object(
-                handlers, "ocr_slip",
-                return_value=_ocr(4000,
-                                  raw_text="01006665554443332222")):
+        q = self._callback("buy:back:server")
+        self.assertIn("Server လေး", q.edited[-1][0])
+        self._callback("buy:s:TH")
+        self._callback("buy:m:1")
+        q = self._callback("buy:back:months")
+        self.assertIn("သက်တမ်း", q.edited[-1][0])
+        q = self._callback("buy:cancel")
+        self.assertIn("ပယ်ဖျက်လိုက်ပါပြီ", q.edited[-1][0])
+        self.assertNotIn("awaiting_slip", self._customer())
+        self.assertNotIn("months", self._customer())
+
+    def test_name_step_rejects_non_english(self):
+        self._callback("menu:buy")
+        self._callback("buy:s:SG")
+        self._callback("buy:m:1")
+        self._text("အောင်အောင်")
+        self.assertIn("English", self._customer_texts()[-1])
+        self.assertEqual(self._customer().get("expecting"), "key_name")
+
+    def test_renew_flow_existing_key(self):
+        _seed_issued_key(self.st)
+        q = self._callback("menu:renew")
+        self.assertIn("သက်တမ်းတိုးပေးရမလဲ", q.edited[-1][0])
+        q = self._callback("renew:key:Tester__1_12_2026")
+        self.assertIn("သက်တမ်းတိုးမယ်", q.edited[-1][0])
+        q = self._callback("buy:m:3")
+        # Renew skips the name step, straight to payment.
+        self.assertIn("သက်တမ်းတိုး", q.edited[-1][0])
+        self.assertIn("Slip ပုံလေး ပို့ပေးပါဗျ", q.edited[-1][0])
+        self.assertTrue(self._customer().get("awaiting_slip"))
+        self.assertEqual(self._customer().get("server"), "SG")
+
+    def test_renew_no_key(self):
+        q = self._callback("menu:renew")
+        self.assertIn("ကီးလေး မတွေ့ဘူး", q.edited[-1][0])
+
+    def test_prices_and_help_and_support(self):
+        q = self._callback("menu:prices")
+        self.assertIn("၄,၀၀၀ ကျပ်", q.edited[-1][0])
+        self.assertIn("KPay", q.edited[-1][0])
+        q = self._callback("menu:help")
+        self.assertIn("/buy", q.edited[-1][0])
+        self.assertIn("@KHP25", q.edited[-1][0])
+        q = self._callback("menu:support")
+        self.assertIn("စာလေး ရိုက်ပို့ပေးပါ", q.edited[-1][0])
+        self._text("Key မချိတ်ဘူး ကူညီပေးပါ")
+        self.assertTrue(any("Support" in t and "Key မချိတ်ဘူး" in t
+                            for t in self._owner_texts()))
+        self.assertIn("Admin ထံ စာလေး ပို့ပေးလိုက်ပါပြီ",
+                      self._customer_texts()[-1])
+
+    @mock.patch.object(handlers.panels, "issue_key",
+                       return_value=(True, FAKE_LINK, None))
+    def test_slip_status_checking_then_verified(self, _mock_issue):
+        self._callback("menu:buy")
+        self._callback("buy:s:SG")
+        self._callback("buy:m:1")
+        self._callback("name:use")
+        ocr = _ocr(4000, raw_text="01007776665554443333",
+                   qr_text="KPRSC.x", qr_check="match")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
             self._photo(SLIP)
+        # Status message sent first, then edited to ✅.
+        self.assertTrue(any("Slip လေး လက်ခံရရှိပါပြီ" in t
+                            and "စစ်ဆေးနေပါတယ်" in t
+                            for t in self._customer_texts()))
+        self.assertTrue(any(t.startswith("✅ Slip လေး အတည်ပြုပြီးပါပြီ")
+                            for t in self._edited_texts()))
         self.assertEqual(len(self.st["issued_keys"]), 1)
-        self.assertTrue(self.st["credit_queue"][0].get("paid"))
 
-    def test_credit_job_day1_reminder_names_deadline(self):
-        _seed_credit(self.st)
-        e = self.st["credit_queue"][0]
-        e["day1_ms"] = _now_ms() - 1000
-        e["day2_ms"] = _now_ms() + 24 * 3600 * 1000
-        e["day3_ms"] = _now_ms() + 3 * 24 * 3600 * 1000
-        with mock.patch.object(handlers.panels, "get_key_status",
-                               return_value=None):
-            asyncio.run(handlers.credit_job(self.ctx))
-        self.assertTrue(e.get("reminded1"))
-        texts = [t for c, t, _k in self.bot.sent if c == self.user.id]
-        self.assertTrue(any("သတိပေး" in t for t in texts))
-        self.assertTrue(any("နောက်ဆုံးထား" in t for t in texts))
-        self.assertFalse(e.get("deleted"))
+    def test_slip_status_rejected_reused(self):
+        ocr = _ocr(10000, raw_text="01004354071028280707")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertTrue(any("စစ်ဆေးနေပါတယ်" in t
+                            for t in self._customer_texts()))
+        self.assertTrue(any(t.startswith("❌ Slip လေး အတည်မပြုနိုင်သေးဘူး")
+                            for t in self._edited_texts()))
+        self.assertEqual(len(self.st["issued_keys"]), 0)
+        self.assertEqual(len(self.st["pending_slips"]), 1)
 
+    def test_slip_status_unclear_goes_pending(self):
+        ocr = _ocr(4000, recipient=None, confident=False,
+                   raw_text="4,000.00 Ks")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertTrue(any(t.startswith("⏳ Slip လေး လက်ခံရရှိပါပြီ")
+                            and "Admin ကိုယ်တိုင်" in t
+                            for t in self._edited_texts()))
+        self.assertEqual(len(self.st["pending_slips"]), 1)
+        self.assertEqual(len(self.st["issued_keys"]), 0)
 
-class TestTeachingV1215(FlowTestCase):
-    """v1.2.15 — daily teaching 2026-12-04: Dec 3-4 @KHP25 phrases
-    replayed end to end through on_text."""
+    def test_non_slip_photo_no_pending(self):
+        ocr = _ocr(amount=None, recipient=None, confident=False,
+                   raw_text="")
+        with mock.patch.object(handlers, "ocr_slip", return_value=ocr):
+            self._photo(SLIP)
+        self.assertTrue(any("Slip ပုံလေး မဟုတ်ဘူး" in t
+                            for t in self._edited_texts()))
+        self.assertEqual(len(self.st["pending_slips"]), 0)
+        self.assertFalse(self._customer().get("checking_slip"))
 
-    def test_polite_buy_form_starts_buy_flow(self):
-        # Thar Latt 2026-12-03 20:18: "Key အသစ်ဝယ်ပါမယ်".
-        self._text("Key အသစ်ဝယ်ပါမယ်")
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
+    def test_unknown_question_forwarded_not_dead_ended(self):
+        self._text("Outline ကို Smart TV မှာ သုံးလို့ရလား")
+        # Natural honest reply + menu with Admin button.
+        _chat, text, kwargs = self.bot.sent[-1]
+        self.assertIn("သေချာ မဖြေနိုင်သေးဘူး", text)
+        self.assertIn("Admin ကို မေးပေးထားပါတယ်", text)
+        labels = [b.text for row in
+                  kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn("🛒 Key ဝယ်မယ်", labels)
+        self.assertIn("📩 Admin နဲ့ တိုက်ရိုက်ပြောမယ်", labels)
+        # Question forwarded to the owner.
+        self.assertTrue(any("Smart TV" in t
+                            for t in self._owner_texts()))
 
-    def test_trial_take_starts_buy_flow(self):
-        # H Mk 2026-12-03 17:00: "အဲ့တာယူ" after trialing.
-        self._text("အဲ့တာယူ")
-        self.assertIn("ဘယ်နှစ်လယူမလဲ", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
-
-    def test_goodbye_while_awaiting_slip(self):
-        # "တာတာပါ" mid-buy: farewell, never the slip nudge, never
-        # a plan declaration; the waited-for slip stays waited for.
-        self._text("ဝယ်မယ်")
-        self._text("3လ")
-        self._text("SG")
-        self.assertTrue(self._customer().get("awaiting_slip"))
-        self._text("တာတာပါ")
-        self.assertIn("တာတာ", self.bot.sent[-1][1])
-        self.assertNotIn("slip လေး ပို့ပေးနော်", self.bot.sent[-1][1])
-        self.assertNotIn("ယူမယ်နော်", self.bot.sent[-1][1])
-        # The plan prompt appears exactly once in the whole
-        # conversation — the legitimate ask_slip prompt, never
-        # re-declared by the farewell.
-        self.assertEqual(self._plan_prompt_count(), 1)
-        self.assertTrue(self._customer().get("awaiting_slip"))
-
-    def test_mytel_question_answers_directly(self):
-        # Live 2026-12-03 05:49: "mytel ရလား".
-        self._text("mytel ရလား")
-        self.assertIn("Mytel Pay မရပါဘူး", self.bot.sent[-1][1])
-        self.assertIn("09763423467", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
-
-    def test_repeat_frustration_asks_to_repeat(self):
-        # Nway Oo Aung 2026-12-03 15:00.
-        self._text("ခဏခဏ ပြန်ဖြေနေရတယ်")
-        self.assertIn("ပြန်ပြောပေးပါလား", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
-
-    def test_what_are_you_saying_gets_confused_reply(self):
-        # H Mk 2026-12-03 17:00: "ဘာတွေပြောနေတာလဲ".
-        self._text("ဘာတွေပြောနေတာလဲ")
-        self.assertIn("ရှင်းပြတာ မရှင်းဘူး", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
-
-    def test_which_server_lists_servers(self):
-        self._text("ဘယ်ဆာဗာ")
-        self.assertIn("ဆာဗာ ၃ ခု", self.bot.sent[-1][1])
-        self.assertNotIn("နားမလည်လို့", self.bot.sent[-1][1])
+    def test_plain_free_text_not_forwarded(self):
+        self._text("မင်္ဂလာပါ")
+        self.assertEqual(self._owner_texts(), [])
+        self.assertIn("Menu လေးကနေ", self._customer_texts()[-1])

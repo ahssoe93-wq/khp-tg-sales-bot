@@ -1,24 +1,24 @@
 """Telegram handlers for the KHP sales bot (python-telegram-bot v21).
 
-Flows: buy (slip -> verify -> issue), key change / swap (ownership
-checked), credit (reminders + day-3 delete), troubleshooting,
-trial keys, "My keys", expiry reminders, owner tools
-(/sales /pending /ok /no /credit /swaps /serverfixed /broadcast).
+v1.3.0 (user order 2026-12-19 02:43): BOT-STYLE selling only.
+The human-like free-text sales conversation is REMOVED — customers
+use the inline Menu / commands (buy / renew / my keys / change /
+trial / prices / help), step by step with buttons. Free text
+outside an expected input step (key name, support message) gets
+ONE short bot message + the main menu. No sales-staff persona.
 
-Rules mirrored from the sales loop:
+Slip flow unchanged in strength: a slip photo immediately gets a
+"checking" status message, then the result (verified -> key sent
+alone + pinned; rejected -> short reason; unclear -> owner
+pending). OCR + KBZPay QR cross-checks + txn-reuse + the issue
+fraud choke point are exactly as before (sales_core.decide is now
+used ONLY for the verified-slip issue decision).
+
 - Send ONLY the key link, then a thank-you. Pin the key message.
 - React ❤️ to customer messages. Never use 👍.
-- Burmese, warm and polite, "ကျွန်တော်" never "ငါ".
-- AI talk layer REMOVED in v1.2.12 (user order 2026-12-04
-  ~01:05: "Gemini ဖြုတ်ပေးတော့" — since Gemini, everything
-  went wrong). The bot is pure rules again, like before
-  v1.2.5: a PURE-unknown message gets the dictated fallback
-  verbatim, and an off-topic message mid-buy gets a brief ack
-  + the pending question re-asked once. NO Gemini API call
-  is made anywhere; GEMINI_API_KEY is unread and unused.
-  The decide() actions are still named "ai_reply" /
-  "ai_reply_then_ask" for history — they now mean
-  "pure-unknown" / "pure-unknown mid-buy", answered by rules.
+- Short, clear steps, but replies warm and natural in
+  Burmese (user clarification 2026-12-19 02:47) — like a
+  helpful person guiding through the menu, never stiff.
 - Times in Myanmar 12-hour (မနက်/နေ့လယ်/ညနေ/ည), never 24-hour.
 - A down server is "being UPDATED" — never "down/broken" to customers.
 - Never log full key links or passwords (tags only).
@@ -30,18 +30,19 @@ import os
 import re
 import time
 
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, Update)
+from telegram import (BotCommand, BotCommandScopeChat,
+                      InlineKeyboardButton, InlineKeyboardMarkup, Update)
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from . import panels, state as state_mod
 from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANEL_PASSWORD,
-                     PANELS, PLANS, TRIAL_LINKS, VERSION)
+                     PANELS, PAY_KPAY, PAY_WAVE, PLANS, TRIAL_LINKS,
+                     VERSION)
 from .sales_core import (MM, CREDIT_DAYS, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
-                         classify, classify_photo,
+                         classify_photo,
                          clean_tag_name, count_escalations_today, decide,
-                         detect_months, detect_server, detect_server_latest,
-                         detect_unavailable_server, extract_key_name,
+                         detect_months, detect_server,
                          find_near, find_reused, best_reused, fmt_date_mm,
                          fmt_time_mm, log_escalation, log_unknown_phrase,
                          looks_like_slip, myanmar_digits,
@@ -60,34 +61,97 @@ KNOWN_FORMS = {"Khin Hnin Phyu": "ma", "Maung Wi": "ko", "Soe Tint": "ko",
                "Aung Hein Soe": "ko"}
 
 MAIN_MENU = InlineKeyboardMarkup([
-    [InlineKeyboardButton("🛒 ကီးဝယ်မယ်", callback_data="menu:buy"),
-     InlineKeyboardButton("🔑 ကျွန်တော့်ကီးများ", callback_data="menu:mykeys")],
-    [InlineKeyboardButton("🔄 ကီးချိန်းမယ်", callback_data="menu:change"),
-     InlineKeyboardButton("❓ အကူအညီ", callback_data="menu:help")],
+    [InlineKeyboardButton("🛒 Key ဝယ်မယ်", callback_data="menu:buy"),
+     InlineKeyboardButton("🔄 သက်တမ်းတိုးမယ်", callback_data="menu:renew")],
+    [InlineKeyboardButton("🔑 ကျွန်တော့်ကီး", callback_data="menu:mykeys"),
+     InlineKeyboardButton("🔀 Server ပြောင်းမယ်", callback_data="menu:change")],
+    [InlineKeyboardButton("🎁 အစမ်းကီး (Trial)", callback_data="menu:trial"),
+     InlineKeyboardButton("💰 ဈေးနှုန်း+ငွေလွှဲနံပါတ်",
+                          callback_data="menu:prices")],
+    [InlineKeyboardButton("❓ အကူအညီ (Admin ဆက်သွယ်ရန်)",
+                          callback_data="menu:help")],
 ])
 
-MONTHS_KB = InlineKeyboardMarkup([
-    [InlineKeyboardButton("၁ လ — ၄,၀၀၀ ကျပ်", callback_data="buy:m:1"),
-     InlineKeyboardButton("၂ လ — ၇,၀၀၀ ကျပ်", callback_data="buy:m:2")],
-    [InlineKeyboardButton("၃ လ — ၁၀,၀၀၀ ကျပ်", callback_data="buy:m:3")],
-])
+_CANCEL_ROW = [InlineKeyboardButton("❌ ပယ်ဖျက်မယ်",
+                                    callback_data="buy:cancel")]
+_HOME_ROW = [InlineKeyboardButton("🏠 Menu", callback_data="menu:home")]
 
 SERVER_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("🇸🇬 SG", callback_data="buy:s:SG"),
      InlineKeyboardButton("🇯🇵 JP", callback_data="buy:s:JP"),
      InlineKeyboardButton("🇹🇭 TH", callback_data="buy:s:TH")],
+    _CANCEL_ROW,
 ])
 
-WELCOME = ("မင်္ဂလာပါဗျ 😊\n\n"
-           "၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
-           "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
-           "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။\n\n"
-           "အစမ်းကီးလေးတွေ အရင်စမ်းကြည့်လို့ရပါတယ်ဗျ 👇\n\n"
-           "SG 🇸🇬\n<pre>{sg}</pre>\n\n"
-           "JP 🇯🇵\n<pre>{jp}</pre>\n\n"
-           "TH 🇹🇭\n<pre>{th}</pre>\n\n"
-           "စမ်းပြီးရင် ဘယ်ဆာဗာ ကောင်းလဲ ပြောပေးပါဗျ — "
-           "ဝယ်ယူလိုရင် အောက်က ခလုတ်လေးတွေ နှိပ်လို့ရပါတယ်ဗျ 😊")
+MONTHS_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("၁ လ 400GB — ၄,၀၀၀ ကျပ်", callback_data="buy:m:1")],
+    [InlineKeyboardButton("၂ လ 1000GB — ၇,၀၀၀ ကျပ်", callback_data="buy:m:2")],
+    [InlineKeyboardButton("၃ လ 1500GB — ၁၀,၀၀၀ ကျပ်", callback_data="buy:m:3")],
+    [InlineKeyboardButton("⬅️ နောက်သို့", callback_data="buy:back:server"),
+     InlineKeyboardButton("❌ ပယ်ဖျက်မယ်", callback_data="buy:cancel")],
+])
+
+NAME_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("✅ ဒီနာမည်ပဲ သုံးမယ်", callback_data="name:use")],
+    [InlineKeyboardButton("⬅️ နောက်သို့", callback_data="buy:back:months"),
+     InlineKeyboardButton("❌ ပယ်ဖျက်မယ်", callback_data="buy:cancel")],
+])
+
+PAYMENT_KB = InlineKeyboardMarkup([_CANCEL_ROW, _HOME_ROW])
+
+HELP_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("📩 Admin ထံ စာပို့မယ်",
+                          callback_data="menu:support")],
+    _HOME_ROW,
+])
+
+# Unknown question: main menu + a direct Admin contact button.
+UNKNOWN_KB = InlineKeyboardMarkup(
+    [list(row) for row in MAIN_MENU.inline_keyboard] + [[
+        InlineKeyboardButton("📩 Admin နဲ့ တိုက်ရိုက်ပြောမယ်",
+                             callback_data="menu:support")]])
+
+MENU_TEXT = ("🤖 KHP - 25 BOT\n\nမင်္ဂလာပါဗျ 😊 "
+             "အောက်က Menu လေးကနေ လိုချင်တာလေး ရွေးပေးပါနော်။")
+FREE_TEXT_LINE = ("ဟုတ်ကဲ့ဗျ 😊 အောက်က Menu လေးကနေ "
+                  "လိုချင်တာလေး ရွေးပေးပါနော်။")
+SLIP_CHECKING_LINE = ("⏳ Slip လေး လက်ခံရရှိပါပြီဗျ။ "
+                      "QR နဲ့ ငွေလွှဲအချက်အလက်လေးတွေ "
+                      "စစ်ဆေးနေပါတယ်နော်၊ ခဏလေးစောင့်ပေးပါဗျ...")
+
+CUSTOMER_COMMANDS = [
+    BotCommand("start", "Bot စတင်ရန် / Menu"),
+    BotCommand("menu", "Menu ဖွင့်ရန်"),
+    BotCommand("buy", "Key ဝယ်ရန်"),
+    BotCommand("renew", "သက်တမ်းတိုးရန်"),
+    BotCommand("mykeys", "ကျွန်တော့်ကီး ကြည့်ရန်"),
+    BotCommand("change", "Server ပြောင်းရန်"),
+    BotCommand("trial", "အစမ်းကီး (Trial)"),
+    BotCommand("help", "အကူအညီ / Admin ဆက်သွယ်ရန်"),
+]
+OWNER_COMMANDS = CUSTOMER_COMMANDS + [
+    BotCommand("version", "Bot version စစ်ရန်"),
+    BotCommand("sales", "ဒီနေ့ အရောင်း"),
+    BotCommand("pending", "စစ်ဖို့ကျန် slip များ"),
+    BotCommand("ok", "Slip အတည်ပြုရန်"),
+    BotCommand("no", "Slip ပယ်ရန်"),
+    BotCommand("credit", "အကြွေးစာရင်း"),
+    BotCommand("swaps", "ကီးချိန်းစာရင်း"),
+    BotCommand("serverfixed", "Server ပြန်ကောင်းကြောင်း အကြောင်းကြားရန်"),
+    BotCommand("broadcast", "ဝယ်သူအားလုံးထံ စာပို့ရန်"),
+]
+
+
+def _price_text():
+    return ("💰 ဈေးနှုန်း\n\n"
+            "၁ လ 400GB — ၄,၀၀၀ ကျပ်\n"
+            "၂ လ 1000GB — ၇,၀၀၀ ကျပ်\n"
+            "၃ လ 1500GB — ၁၀,၀၀၀ ကျပ်")
+
+
+def _payment_text():
+    return (f"💳 KPay — {PAY_KPAY} (U Aung Hein Soe)\n"
+            f"💳 Wave — {PAY_WAVE} (Than Zaw Oo)")
 
 
 def _customer(st, user):
@@ -168,6 +232,113 @@ async def _send_key(context, chat_id, link):
         chat_id=chat_id,
         text=f"<pre>{link}</pre>\n\n{PASTE_LINE}",
         parse_mode="HTML")
+
+
+
+# ---------------------------------------------------------------- menu flows
+async def _show(update, context, text, reply_markup=None, query=None,
+                parse_mode=None):
+    """Edit the menu message in place when coming from a button,
+    else send a new message (command / text entry)."""
+    if query is not None:
+        await query.edit_message_text(text, reply_markup=reply_markup,
+                                      parse_mode=parse_mode)
+    else:
+        await _send(update, context, text, reply_markup=reply_markup,
+                    parse_mode=parse_mode)
+
+
+async def _show_menu(update, context, query=None, text=None):
+    await _show(update, context, text or MENU_TEXT, MAIN_MENU, query)
+
+
+async def _start_buy(update, context, st, user, customer, query=None):
+    """Buy step 1: server. Fresh plan — leftovers never declare."""
+    for k in ("months", "server", "months_ms", "key_name", "renew_tag",
+              "awaiting_slip", "expecting"):
+        customer.pop(k, None)
+    customer["expecting"] = "server"
+    state_mod.save(st)
+    await _show(update, context,
+                "🛒 Key ဝယ်မယ်နော်\n\nဘယ် Server လေး ယူမလဲဗျ — ရွေးပေးပါနော် 👇", SERVER_KB, query)
+
+
+async def _start_renew(update, context, st, user, customer, query=None):
+    """Renew: pick an existing key, then months -> payment -> slip.
+    A fresh key is issued for the new term (same server/name)."""
+    owned = _owned_keys(st, user.id)
+    if not owned:
+        await _show(update, context,
+                    "သက်တမ်းတိုးဖို့ ကီးလေး မတွေ့ဘူးဗျ 😊\n\n"
+                    "Key အသစ် ဝယ်ချင်ရင် Menu ကနေ ရွေးပေးပါနော်။",
+                    MAIN_MENU, query)
+        return
+    kb = [[InlineKeyboardButton(f"🔑 {k['tag']} ({k['server']})",
+                                callback_data=f"renew:key:{k['tag']}")]
+          for k in owned]
+    kb.append(_CANCEL_ROW)
+    await _show(update, context,
+                "🔄 သက်တမ်းတိုးမယ်နော်\n\nဘယ်ကီးလေးကို သက်တမ်းတိုးပေးရမလဲဗျ — ရွေးပေးပါနော် 👇",
+                InlineKeyboardMarkup(kb), query)
+
+
+async def _ask_months(update, context, st, customer, query=None,
+                      head=None):
+    customer["expecting"] = "months"
+    state_mod.save(st)
+    await _show(update, context,
+                ((head + "\n") if head else "")
+                + "ဘယ်နှစ်လ ယူမလဲဗျ — သက်တမ်းလေး ရွေးပေးပါနော် 👇\n\n"
+                + _price_text(),
+                MONTHS_KB, query)
+
+
+async def _ask_name(update, context, st, user, customer, query=None):
+    customer["expecting"] = "key_name"
+    state_mod.save(st)
+    current = clean_tag_name(customer.get("name") or "Customer", user.id)
+    await _show(update, context,
+                f"Key နာမည်လေးက {current} ဖြစ်ပါမယ်ဗျ။\n\n"
+                "ဒီနာမည်လေးပဲ သုံးမယ်ဆိုရင် ခလုတ်လေး နှိပ်ပေးပါနော်။\n"
+                "အခြားနာမည်နဲ့ ထုတ်ချင်ရင် English လို ရိုက်ပို့ပေးပါဗျ။",
+                NAME_KB, query)
+
+
+async def _begin_payment(update, context, st, user, customer, query=None):
+    """Final buy step: payment numbers + slip photo request."""
+    months, server = customer.get("months"), customer.get("server")
+    customer["awaiting_slip"] = True
+    customer["checking_slip"] = False
+    customer.pop("expecting", None)
+    state_mod.save(st)
+    price = PLANS[months][1]
+    renew = " (သက်တမ်းတိုး)" if customer.get("renew_tag") else ""
+    await _show(update, context,
+                f"🧾 {server} — {months} လ{renew} — {price:,} ကျပ်\n\n"
+                f"ငွေလွှဲရန် —\n{_payment_text()}\n\n"
+                "Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။\n"
+                "လွှဲပြီးရင် Slip ပုံလေး ပို့ပေးပါဗျ 🙏",
+                PAYMENT_KB, query)
+
+
+async def _show_prices(update, context, query=None):
+    await _show(update, context,
+                _price_text() + "\n\n💳 ငွေလွှဲရန် —\n" + _payment_text(),
+                MAIN_MENU, query)
+
+
+async def _show_help(update, context, query=None):
+    await _show(update, context,
+                "❓ အကူအညီ\n\n"
+                "/buy — Key ဝယ်ရန်\n"
+                "/renew — သက်တမ်းတိုးရန်\n"
+                "/mykeys — ကျွန်တော့်ကီး\n"
+                "/change — Server ပြောင်းရန်\n"
+                "/trial — အစမ်းကီး\n"
+                "/menu — Menu\n\n"
+                "Admin: @KHP25\n"
+                "မေးစရာရှိရင် အောက်က ခလုတ်ကနေ စာပို့နိုင်ပါတယ်။",
+                HELP_KB, query)
 
 
 # ---------------------------------------------------------------- buy flow
@@ -325,7 +496,7 @@ async def _issue_flow(update, context, st, user, customer, months, server,
     for k in ("awaiting_slip", "checking_slip", "verified_slip",
               "expecting", "pending_qr_tid", "months", "server",
               "troubleshooting", "orders", "swap_trial", "swap_apologize",
-              "key_name", "wants_credit", "pending_owner",
+              "key_name", "renew_tag", "wants_credit", "pending_owner",
               "pending_count", "checking_since_ms", "checking_count",
               "checking_pressure"):
         customer.pop(k, None)
@@ -558,7 +729,8 @@ async def _fraud_reject(update, context, st, user, customer, ocr, path,
     return pid
 
 
-async def _send_trial_keys(update, context, intro, closing=None):
+async def _send_trial_keys(update, context, intro, closing=None,
+                           reply_markup=None):
     """Today's trial keys as one-tap-copy code blocks (the same
     <pre> format as /start) — used when a paying customer is asked
     to try the servers before a swap. `closing` overrides the
@@ -570,8 +742,8 @@ async def _send_trial_keys(update, context, intro, closing=None):
                 f"JP 🇯🇵\n<pre>{TRIAL_LINKS['JP']}</pre>\n\n"
                 f"TH 🇹🇭\n<pre>{TRIAL_LINKS['TH']}</pre>\n\n"
                 f"{PASTE_LINE}\n\n"
-                f"{closing or 'ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ — အဲ့ဆာဗာနဲ့ လဲပေးပါ့မယ်ဗျ 🙏'}",
-                parse_mode="HTML")
+                f"{closing or 'ဝယ်ယူချင်ရင် Menu လေးကနေ ရွေးပေးပါနော် 😊'}",
+                reply_markup=reply_markup, parse_mode="HTML")
 
 
 # ---------------------------------------------------------------- change / swap
@@ -595,7 +767,7 @@ async def _start_change(update, context, st, user, customer):
     kb.append([InlineKeyboardButton("❌ မလုပ်တော့ဘူး",
                                     callback_data="chg:cancel")])
     await _send(update, context,
-                "ဘယ်ကီးလေး ချိန်းပေးရမလဲနော် — ရွေးပေးပါဗျ 👇",
+                "ဘယ်ကီးလေးကို ချိန်းပေးရမလဲဗျ — ရွေးပေးပါနော် 👇",
                 reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -731,20 +903,40 @@ async def _my_keys(update, context, st, user):
 async def cmd_start(update, context):
     st = context.bot_data["state"]
     user = update.effective_user
-    customer = _customer(st, user)
-    # A fresh /start means a fresh plan (v1.1.1): clear any months /
-    # server left over from an earlier flow, so a bare "SG" after
-    # /start can never declare a stale "N လ (SG)".
+    _customer(st, user)
+    # A fresh /start means a fresh plan: clear any leftover flow.
     _clear_flow(st, user.id)
     state_mod.save(st)
-    # Trial links ride in <pre> blocks (HTML) so Telegram shows a
-    # one-tap copy button per key — tapping an ss:// link does NOT
-    # open it in Outline, so every key the bot sends goes in a code
-    # block (see _issue_flow / _do_change) with a paste instruction.
-    await _send(update, context, WELCOME.format(
-        sg=TRIAL_LINKS["SG"], jp=TRIAL_LINKS["JP"], th=TRIAL_LINKS["TH"]),
-        reply_markup=MAIN_MENU, parse_mode="HTML")
+    await _show_menu(update, context)
 
+
+async def cmd_menu(update, context):
+    st = context.bot_data["state"]
+    _customer(st, update.effective_user)
+    state_mod.save(st)
+    await _show_menu(update, context)
+
+
+async def cmd_buy(update, context):
+    st = context.bot_data["state"]
+    user = update.effective_user
+    customer = _customer(st, user)
+    await _start_buy(update, context, st, user, customer)
+
+
+async def cmd_renew(update, context):
+    st = context.bot_data["state"]
+    user = update.effective_user
+    customer = _customer(st, user)
+    await _start_renew(update, context, st, user, customer)
+
+
+async def cmd_trial(update, context):
+    st = context.bot_data["state"]
+    _customer(st, update.effective_user)
+    state_mod.save(st)
+    await _send_trial_keys(update, context, "🎁 အစမ်းကီး (Trial)",
+                           reply_markup=MAIN_MENU)
 
 def _clear_flow(st, user_id):
     """Clear one customer's buy-flow flags (issue done, or the owner
@@ -757,24 +949,15 @@ def _clear_flow(st, user_id):
                   "expecting", "pending_qr_tid", "months", "server",
                   "months_ms",
                   "troubleshooting", "orders", "swap_trial",
-                  "swap_apologize", "key_name", "wants_credit",
+                  "swap_apologize", "key_name", "renew_tag",
+                  "wants_credit",
                   "pending_owner", "pending_count", "checking_since_ms",
                   "checking_count", "checking_pressure"):
             rec.pop(k, None)
 
 
 async def cmd_help(update, context):
-    await _send(update, context,
-                "အကူအညီ ❓\n\n"
-                "/start — စျေးနဲ့ အစမ်းကီးတွေ ပြန်ကြည့်ရန်\n"
-                "/mykeys — ကျွန်တော့်ကီးများ ကြည့်ရန်\n"
-                "/change — ကီးချိန်းရန်\n\n"
-                "ကီးဝယ်ချင်ရင် — ဆာဗာရွေးပြီး ငွေလွှဲ၊ slip ပို့ပေးပါဗျ။\n"
-                "ကီးမချိတ်ရင် — ဖုန်း restart လုပ်ပြီး Outline app ကို "
-                "ပိတ်ပြန်ဖွင့်ကြည့်ပါဗျ။\n\n"
-                "တစ်ခုခုအဆင်မပြေရင် ဒီမှာပဲ ပြောပေးပါဗျ 😊",
-                reply_markup=MAIN_MENU)
-
+    await _show_help(update, context)
 
 async def cmd_mykeys(update, context):
     st = context.bot_data["state"]
@@ -826,6 +1009,14 @@ async def _boot_check(app):
     has NO reuse protection, and that used to fail silently (live
     2026-12-04 00:54: a fourth key for one payment)."""
     st = app.bot_data["state"]
+    # v1.3.0: customer command list for everyone; owner commands
+    # only in the owner's chat scope (hidden from customers).
+    try:
+        await app.bot.set_my_commands(CUSTOMER_COMMANDS)
+        await app.bot.set_my_commands(
+            OWNER_COMMANDS, scope=BotCommandScopeChat(chat_id=OWNER_ID))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("set_my_commands failed: %s", exc)
     counts = txn_counts(st)
     log.info("boot: bot v%s seed=%s runtime=%s state_keys=%s qr=%s",
              VERSION, counts["seed"], counts["runtime"], counts["state"],
@@ -1138,36 +1329,64 @@ async def on_callback(update, context):
     user = query.from_user
     customer = _customer(st, user)
     data = query.data or ""
-    if data == "menu:buy":
-        customer["expecting"] = "months"
-        state_mod.save(st)
-        await query.edit_message_text(
-            "ကီးဝယ်မယ်နော် 😊\n\n" + _price_text() +
-            "\n\nဘယ်နှစ်လယူမလဲနော် — ရွေးပေးပါဗျ 👇",
-            reply_markup=MONTHS_KB)
+    if data == "menu:home":
+        await _show_menu(update, context, query=query)
+    elif data == "menu:buy":
+        await _start_buy(update, context, st, user, customer, query=query)
+    elif data == "menu:renew":
+        await _start_renew(update, context, st, user, customer,
+                           query=query)
     elif data == "menu:mykeys":
         await _my_keys(update, context, st, user)
     elif data == "menu:change":
         await _start_change(update, context, st, user, customer)
+    elif data == "menu:trial":
+        await _send_trial_keys(update, context, "🎁 အစမ်းကီး (Trial)",
+                               reply_markup=MAIN_MENU)
+    elif data == "menu:prices":
+        await _show_prices(update, context, query=query)
     elif data == "menu:help":
-        await _send(update, context,
-                    "အကူအညီ ❓\n\n"
-                    "/start — စျေးနဲ့ အစမ်းကီးတွေ\n"
-                    "/mykeys — ကျွန်တော့်ကီးများ\n"
-                    "/change — ကီးချိန်းရန်\n\n"
-                    "ကီးဝယ်ချင်ရင် ဆာဗာရွေးပြီး ငွေလွှဲ၊ slip ပို့ပေးပါဗျ။",
-                    reply_markup=MAIN_MENU)
-    elif data.startswith("buy:m:"):
-        months = int(data.split(":")[2])
-        customer["months"] = months
-        # Fresh months (v1.2.1): stamped so a later server tap can
-        # tell THIS flow's months from a leftover value.
-        customer["months_ms"] = int(now_mm().timestamp() * 1000)
-        customer["expecting"] = "server"
+        await _show_help(update, context, query=query)
+    elif data == "menu:support":
+        customer["expecting"] = "support"
         state_mod.save(st)
-        await query.edit_message_text(
-            f"{months} လ ယူမယ်နော် 😊\n\nဘယ်ဆာဗာလေး ယူမလဲနော် — "
-            f"ရွေးပေးပါဗျ 👇", reply_markup=SERVER_KB)
+        await _show(update, context,
+                    "📩 Admin ထံ ပို့ချင်တဲ့ စာလေး ရိုက်ပို့ပေးပါနော်။",
+                    InlineKeyboardMarkup([_CANCEL_ROW]), query)
+    elif data == "buy:cancel":
+        _clear_flow(st, user.id)
+        customer.pop("change", None)
+        state_mod.save(st)
+        await _show_menu(update, context, query=query,
+                         text="ဟုတ်ကဲ့ဗျ၊ ပယ်ဖျက်လိုက်ပါပြီနော် 😊\n\n" + MENU_TEXT)
+    elif data == "buy:back:server":
+        if customer.get("renew_tag"):
+            await _start_renew(update, context, st, user, customer,
+                               query=query)
+        else:
+            customer["expecting"] = "server"
+            state_mod.save(st)
+            await _show(update, context,
+                        "🛒 Key ဝယ်မယ်နော်\n\nဘယ် Server လေး ယူမလဲဗျ — ရွေးပေးပါနော် 👇",
+                        SERVER_KB, query)
+    elif data == "buy:back:months":
+        await _ask_months(update, context, st, customer, query=query)
+    elif data.startswith("renew:key:"):
+        tag = data.split(":", 2)[2]
+        key = next((k for k in _owned_keys(st, user.id)
+                    if k["tag"] == tag), None)
+        if not key:
+            await _show_menu(update, context, query=query,
+                             text="အဲ့ကီးလေး မတွေ့ဘူးဗျ 😊\n\n" + MENU_TEXT)
+            return
+        customer["renew_tag"] = tag
+        customer["server"] = key["server"]
+        customer["key_name"] = clean_tag_name(tag.split("__")[0], user.id)
+        customer.pop("months", None)
+        state_mod.save(st)
+        await _ask_months(
+            update, context, st, customer, query=query,
+            head=f"🔄 {tag} ({key['server']}) သက်တမ်းတိုးမယ်")
     elif data.startswith("buy:s:"):
         server = data.split(":")[2]
         customer["server"] = server
@@ -1189,38 +1408,44 @@ async def on_callback(update, context):
                 await _issue_flow(update, context, st, user, customer,
                                   m, server, slip_ocr=ocr)
                 return
-        months = customer.get("months")
-        if not months or customer.get("expecting") != "server" \
-                or not _months_fresh(customer):
-            # No FRESH months chosen in THIS flow (stale or none) —
-            # never declare a plan from a leftover value (v1.2.1:
-            # the live test declared "2 လ (SG)" from a months=2
-            # left over from an earlier session): ask months only.
-            customer["expecting"] = "months"
+        state_mod.save(st)
+        await _ask_months(update, context, st, customer, query=query,
+                          head=f"Server: {server}")
+    elif data.startswith("buy:m:"):
+        months = int(data.split(":")[2])
+        customer["months"] = months
+        # Fresh months: stamped so a later slip can tell THIS flow's
+        # months from a leftover value.
+        customer["months_ms"] = int(now_mm().timestamp() * 1000)
+        if not customer.get("server"):
+            customer["expecting"] = "server"
             state_mod.save(st)
-            await query.edit_message_text(
-                "ဘယ်နှစ်လယူမလဲနော် — ရွေးပေးပါဗျ 👇",
-                reply_markup=MONTHS_KB)
+            await _show(update, context,
+                        "🛒 Key ဝယ်မယ်နော်\n\nဘယ် Server လေး ယူမလဲဗျ — ရွေးပေးပါနော် 👇",
+                        SERVER_KB, query)
             return
-        # Plan chosen — the ask_slip prompt goes out now, so the
-        # customer is awaiting a slip (v1.1 flow state).
-        customer["awaiting_slip"] = True
-        customer["checking_slip"] = False
+        state_mod.save(st)
+        if customer.get("renew_tag"):
+            await _begin_payment(update, context, st, user, customer,
+                                 query=query)
+        else:
+            await _ask_name(update, context, st, user, customer,
+                            query=query)
+    elif data == "name:use":
+        customer["key_name"] = clean_tag_name(
+            customer.get("name") or "Customer", user.id)
         customer.pop("expecting", None)
         state_mod.save(st)
-        await query.edit_message_text(
-            f"{months} လ ({server}) ယူမယ်နော် 😊\n\n"
-            f"ငွေလွှဲရန် —\n💳 KPay — 09763423467 (U Aung Hein Soe)\n"
-            f"💳 Wave — 09668560403 (Than Zaw Oo)\n\n"
-            f"လွှဲပြီးရင် slip လေး ပို့ပေးပါဗျ 🙏\n"
-            f"Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။")
+        await _begin_payment(update, context, st, user, customer,
+                             query=query)
     elif data.startswith("chg:key:"):
         tag = data.split(":", 2)[2]
         key = next((k for k in _owned_keys(st, user.id)
                     if k["tag"] == tag), None)
         if not key:
-            await query.edit_message_text("အဲ့ကီးလေး မတွေ့ဘူးဗျ — "
-                                          "/change ကနေ ပြန်စပေးပါဗျ။")
+            await query.edit_message_text(
+                "အဲ့ကီးလေး မတွေ့ဘူးဗျ — /change ကနေ ပြန်စပေးပါနော်။",
+                reply_markup=MAIN_MENU)
             return
         await _ask_change_server(update, context, st, user, key)
     elif data.startswith("chg:srv:"):
@@ -1229,13 +1454,13 @@ async def on_callback(update, context):
     elif data == "chg:cancel":
         customer.pop("change", None)
         state_mod.save(st)
-        await query.edit_message_text("ဟုတ်ကဲ့ဗျ၊ မချိန်းတော့ဘူးနော် 😊",
+        await query.edit_message_text("ဟုတ်ကဲ့ဗျ၊ ပယ်ဖျက်လိုက်ပါပြီနော် 😊",
                                       reply_markup=MAIN_MENU)
     elif data == "bc:yes":
         pending = st.get("broadcast_pending", {}).pop(str(OWNER_ID), None)
         state_mod.save(st)
         if not pending:
-            await query.edit_message_text("ပို့စရာ စာ မရှိတော့ဘူးဗျ။")
+            await query.edit_message_text("ပို့စရာ စာ မရှိတော့ပါ။")
             return
         sent, failed = 0, 0
         for uid in list(st.get("customers", {}).keys()):
@@ -1247,655 +1472,154 @@ async def on_callback(update, context):
                 failed += 1
             await asyncio.sleep(0.05)
         await query.edit_message_text(
-            f"✅ ပို့ပြီးပြီဗျ — {sent} ယောက် ပို့ရပြီး၊ "
-            f"{failed} ယောက် ပို့မရဘူးဗျ။")
+            f"✅ ပို့ပြီးပါပြီ — {sent} ယောက် ပို့ရပြီး၊ "
+            f"{failed} ယောက် ပို့မရပါ။")
     elif data == "bc:no":
         st.get("broadcast_pending", {}).pop(str(OWNER_ID), None)
         state_mod.save(st)
-        await query.edit_message_text("ဟုတ်ကဲ့ဗျ၊ မပို့တော့ဘူးနော် 😊")
-
-
-def _price_text():
-    return ("၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
-            "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
-            "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။")
-
+        await query.edit_message_text("ဟုတ်ကဲ့ဗျ၊ ပယ်ဖျက်လိုက်ပါပြီနော် 😊")
 
 # ---------------------------------------------------------------- text / photo
-def _decide_ctx(st, user, customer, intents, text, text_months,
-                text_server):
-    """The decide() context: flow state + this message's fresh pieces
-    + the unpaid-credit list for the debt question (SBH II)."""
-    return {"has_key": _has_key(st, user.id),
-            "trial_key": "trial" in intents or "TEST" in text.upper(),
-            "awaiting_slip": bool(customer.get("awaiting_slip")),
-            "checking_slip": bool(customer.get("checking_slip")),
-            "slip_verified": bool(customer.get("verified_slip")),
-            "expecting": customer.get("expecting"),
-            "text_months": text_months, "text_server": text_server,
-            "months_ms": customer.get("months_ms"),
-            "server_asked": detect_unavailable_server(text),
-            "unpaid_credit": [e for e in st.get("credit_queue", [])
-                              if e.get("buyer_user_id") == user.id
-                              and not e.get("paid")
-                              and not e.get("deleted")],
-            "plan_fresh": bool(customer.get("plan_fresh"))}
-
-
-# Intents that are REAL questions with a reply_only answer in
-# decide() — safe to answer while a slip is being checked or sits
-# with the owner (user 2026-12-03 04:36: "ဘယ်လိုသုံးရတာလဲ",
-# "GB လိုလား", "Free လား" were swallowed by the checking line).
-# "how_long" is deliberately NOT here — while waiting it counts as
-# pressure toward the honest reply, never a decide() answer.
-_ANSWERABLE_WHILE_WAITING = {
-    "how_to_use", "gb_question", "trial", "price", "servers_ask",
-    "pay_how", "payment_methods", "what_is_vpn", "line_quality",
-    "which_better",
-    "key_longevity", "greeting", "how_are_you", "whoami",
-    "ai_question", "purpose_jp", "purpose_th", "blessing",
-    "goodnight", "scammer_ask", "unlimited", "reseller", "chinese",
-    "gift", "gb_check", "debt_ask", "works_ok",
-    # v1.2.3 teaching: real questions with a reply_only answer —
-    # referral thank-you, "already told you", which app, same code,
-    # and a country the bot does not sell.
-    "referral", "already_told", "app_ask", "same_code_ask",
-    "server_unavailable", "cant_find",
-    # v1.2.11: a "can't find it" while waiting gets its answer too
-    # (trial keys / what is missing), never the checking line.
-    # v1.2.14: a credit-duration question or a late-pay promise
-    # while waiting gets its policy answer too — both are real
-    # questions with reply_only answers, never a checking line.
-    "credit_duration", "late_pay",
-    # v1.2.15: a farewell or a Mytel Pay question while waiting
-    # gets its answer too — never the checking line, never the
-    # slip nudge.
-    "goodbye", "mytel_ask",
-    # v1.2.16: an availability / beyond-3-months / check-request /
-    # sharing question while waiting gets its answer too — all are
-    # real questions with reply_only answers.
-    "availability", "extend_beyond", "check_ask", "multi_device",
-    # v1.2.17: VLESS / other-brand / refund / admin-handoff /
-    # service / free-month / expiry / account / server-choice /
-    # download / copy-fail / how-to-buy questions while waiting
-    # get their answers too (escalate_reply also alerts the owner).
-    "vless_ask", "other_vpn", "refund", "admin_handoff",
-    "service_ask", "free_month_ask", "expiry_ask", "account_ask",
-    "server_choice", "deictic_server", "download_link",
-    "copy_fail", "how_to_buy", "multi_key", "key_confirm",
-    "slip_note_apology", "try_report", "retest_ask",
-    "swap_consent",
-}
-
-
-# The plain-truth line for a slip that has waited too long (used by
-# the on_text honest reply AND the pending_job self-clear).
+# Plain-truth line for a slip that has waited too long (pending_job
+# self-clear): the owner is checking it personally.
 HONEST_CHECKING_LINE = (
-    "တောင်းပန်ပါတယ်ဗျ 🙏 slip လေးကို ပိုင်ရှင် ကိုယ်တိုင် စစ်ပေးနေပါတယ် — "
-    "အတည်ပြုပြီးတာနဲ့ ကီးလေး ချက်ချင်း ပို့ပေးပါ့မယ်ဗျ။ ခနလေး စောင့်ပေးပါနော်။")
+    "⏳ Slip လေးကို Admin ကိုယ်တိုင် စစ်ဆေးနေပါတယ်ဗျ။ "
+    "အတည်ပြုပြီးတာနဲ့ Key လေး ချက်ချင်း ပို့ပေးပါ့မယ်နော် — ခဏလေး စောင့်ပေးပါဗျ 🙏")
 
 
-# Brief acknowledgment for an off-topic message while a buy
-# choice is pending (v1.2.6, live test 2026-12-03 21:54; made
-# the ONLY path in v1.2.12 when Gemini was removed): the generic
-# "don't understand" fallback must NEVER answer a customer who
-# is mid-buy — it reads as if the bot forgot the conversation.
-# A short ack + the pending question re-asked once is the answer;
-# the flow state is kept.
-MID_FLOW_ACK = "ဟုတ်ကဲ့ဗျ 😊"
+_QUESTION_MARKERS = ("?", "？", "လား", "လဲ", "မလဲ", "ဘယ်လို",
+                     "ဘာလို့", "ဘယ်မှာ", "ဘယ်တော့", "ဘယ်လောက်",
+                     "ရလား", "ရှိလား", "သိလား", "ပြောပြ", "ရှင်းပြ",
+                     "how", "why", "what", "when", "where")
 
 
-async def _answer_while_waiting(update, context, st, user, customer,
-                                intents, text, months, server,
-                                text_months, text_server,
-                                allow_unknown=True):
-    """Answer a real question (or gibberish — the decide() fallback)
-    while the customer is waiting on a slip check, WITHOUT touching
-    the waiting state. Returns True if it answered. Only reply_only
-    / follow_up answers are sent — a flow action (ask_slip, issue,
-    ...) is never fired from a waiting state. 'how long' /
-    complaint messages are NOT answered here — they count as
-    pressure toward the honest reply in the checking branch (a
-    'how long' text also carries 'price', which would otherwise
-    smuggle it into decide()'s stale checking line)."""
-    if "how_long" in intents or "complaint" in intents:
-        return False
-    if not (intents & _ANSWERABLE_WHILE_WAITING
-            or (allow_unknown and intents == {"unknown"})):
-        return False
-    ctx = _decide_ctx(st, user, customer, intents, text, text_months,
-                      text_server)
-    action, replies, _hint = decide(customer, intents, months, server,
-                                    None, ctx)
-    if action == "ai_reply":
-        # Pure unknown while waiting (v1.2.12, Gemini removed):
-        # the dictated fallback verbatim — no AI call is made.
-        await _send(update, context, replies[0] if replies else "")
-        state_mod.save(st)
-        return True
-    if action == "ai_reply_then_ask":
-        # (v1.2.6) While a slip is being checked, the pending buy
-        # question keeps its OLD bare re-prompt — the waiting path
-        # is untouched; the AI answer belongs to the main flow.
-        # replies[1] is that re-prompt, replies[0] the fallback.
-        if len(replies) > 1 and replies[1]:
-            await _send(update, context, replies[1])
-        state_mod.save(st)
-        return True
-    if action == "reply_then_ask":
-        # (v1.2.10) A rule answer while a slip is being checked: send
-        # the ANSWER only (replies[0]) — the pending buy question is
-        # NOT re-asked here, and the waiting state is untouched.
-        if replies:
-            await _send(update, context, replies[0])
-        state_mod.save(st)
-        return True
-    if action == "trial_keys":
-        # (v1.2.11) Trial keys while a slip is being checked: serve
-        # the bot's own links, waiting state untouched.
-        await _send_trial_keys(
-            update, context,
-            replies[0] if replies else "အစမ်းကီးလေးတွေပါဗျ 😊",
-            closing="စမ်းပြီးရင် ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ 🙏")
-        state_mod.save(st)
-        return True
-    if action == "escalate_reply":
-        # (v1.2.17) VLESS / refund / admin-handoff while waiting:
-        # answer + alert the owner, waiting state untouched.
-        for r in replies:
-            await _send(update, context, r)
-        await _alert_owner(context, st, user.id, customer,
-                           "escalate_reply",
-                           f"{sorted(intents & _ANSWERABLE_WHILE_WAITING)}",
-                           "ဝယ်သူကို ပြန်ဖြေထားပြီး admin ကြည့်ဖို့ "
-                           "ပြောထားပါတယ်ဗျ")
-        state_mod.save(st)
-        return True
-    if action not in ("reply_only", "follow_up") or not replies:
-        return False
-    for r in replies:
-        await _send(update, context, r)
-    state_mod.save(st)
-    return True
+def _is_question(text):
+    """Question-like free text the bot has no menu flow for."""
+    t = text.lower()
+    return any(m in t for m in _QUESTION_MARKERS)
 
 
-# Intents that start a NEW flow — they break a customer OUT of the
-# checking state (user 2026-12-03 04:38): a customer is never
-# trapped in one state forever. A complete fresh plan in one message
-# ("JP 3လစာ") counts too; a single bare piece ("3လ" / "JP" alone)
-# may belong to the checked slip, so it stays.
-_BREAKOUT_INTENTS = {"buy", "swap_ask", "not_working",
-                     "credit", "key_not_received", "renew"}
-# NOTE: "trial" is deliberately NOT a breakout — a "Free လား"
-# while waiting gets the trial INFO reply (via
-# _answer_while_waiting) and the checking state stays put (user
-# 2026-12-03 04:36: free-trial questions need an answer, not a
-# new flow). A buy / fresh plan is the escape.
+async def _forward_unknown(context, st, user, customer, text):
+    """Log + forward an unknown question to the owner (anti-spam:
+    _alert_owner dedups per customer per hour; the phrase log
+    always records it for the daily digest). Never guess an
+    answer, never dead-end the customer (user 2026-12-19 02:48)."""
+    log_unknown_phrase(text, os.path.dirname(state_mod.STATE_PATH))
+    await _alert_owner(context, st, user.id, customer,
+                       "unknown_question",
+                       f"Bot မသိတဲ့ မေးခွန်း: {text[:200]}",
+                       "ဝယ်သူကို Menu + Admin ခလုတ် ပြထားပါတယ်ဗျ")
 
 
 async def on_text(update, context):
+    """Bot-style text handling (v1.3.0): NO free-text conversation.
+    Text is only accepted inside a structured step — the key-name
+    step and the support-message step. Anything else gets ONE
+    short bot message + the menu (or the current step's prompt)."""
     st = context.bot_data["state"]
     user = update.effective_user
     message = update.effective_message
-    text = message.text or ""
+    text = (message.text or "").strip()
     customer = _customer(st, user)
     await _react(message)
-    # Refusal: cancel unpaid credit keys (delete + no reminders).
-    intents = classify(text)
-    # The plan BEFORE this message — a new plan answer (months +
-    # server) while a slip is awaited is a SECOND order (SBH II
-    # multi-key), not a replacement of the first.
-    old_months = customer.get("months")
-    old_server = customer.get("server")
-    old_key_name = customer.get("key_name")
-    # A key-holder name given inside an order ("KyawZaw SG 2 လစာ").
-    new_key_name = extract_key_name(text)
-    if new_key_name:
-        customer["key_name"] = new_key_name
-    # The bot asked "ဘယ်သူ့နာမည်နဲ့ ထုတ်ပေးရမလဲ" (buying for someone
-    # else): the answer IS the name. A bare Latin name (1–14 chars)
-    # or "နာမည် X" completes the plan; anything else re-asks.
-    if customer.get("expecting") == "key_name":
-        name = new_key_name
-        if not name:
-            bare = norm(text).strip()
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,14}", bare):
-                name = clean_tag_name(bare)
-        if name:
-            customer["key_name"] = name
+    expecting = customer.get("expecting")
+    if expecting == "key_name":
+        bare = norm(text).strip()
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,14}", bare):
+            customer["key_name"] = clean_tag_name(bare)
             customer.pop("expecting", None)
-            customer["plan_fresh"] = True
+            state_mod.save(st)
+            await _begin_payment(update, context, st, user, customer)
         else:
             await _send(update, context,
-                        "နာမည်လေး English လိုလေး ရေးပေးပါဗျ 🙏 "
-                        "(ကီးနာမည်က English ပဲ ရလို့ပါဗျ)")
+                        "Key နာမည်လေးကို English လို ရိုက်ပို့ပေးပါဗျ 🙏 "
+                        "(ဥပမာ — AungAung)",
+                        reply_markup=NAME_KB)
             state_mod.save(st)
-            return
-    # Troubleshooting mode (v1.1.1): "key not working" means the bot
-    # is about to ask for an app screenshot — a later photo is the
-    # app screenshot, never a payment slip. Cleared when it works,
-    # when a new purchase starts, or when the flow ends.
-    was_troubleshooting = bool(customer.get("troubleshooting"))
-    if "not_working" in intents:
-        customer["troubleshooting"] = True
-    if "works_ok" in intents or "buy" in intents:
-        customer.pop("troubleshooting", None)
-        customer.pop("swap_trial", None)
-    if "refusal" in intents:
-        await _handle_refusal(update, context, st, user, customer)
+        return
+    if expecting == "support":
+        customer.pop("expecting", None)
+        state_mod.save(st)
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"📩 Support — {_owner_who(customer, user.id)}\n"
+                     f"{text[:1000]}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("support forward failed: %s", exc)
         await _send(update, context,
-                    "ဟုတ်ကဲ့ဗျ၊ ရပါတယ်နော်။\n\n"
-                    "ကီးလေးတွေ ပိတ်ပေးလိုက်ပါပြီဗျ၊ "
-                    "ငွေပေးစရာ မလိုတော့ပါဘူးနော်။\n\n"
-                    "ကျေးဇူးတင်ပါတယ်ဗျ 🙏")
+                    "✅ Admin ထံ စာလေး ပို့ပေးလိုက်ပါပြီဗျ။ ပြန်ဆက်သွယ်ပေးပါ့မယ်နော် 🙏",
+                    reply_markup=MAIN_MENU)
         return
-    # Trial-first swap (SBH II bought-customer flow): the customer
-    # was troubleshooting, the bot offered today's trial keys, and
-    # now they name the server that works — swap to THAT server
-    # (delete old first, same name/expiry, GB = old − used).
-    if customer.get("swap_trial"):
-        target = detect_server_latest(text)
-        if target:
-            owned = _owned_keys(st, user.id)
-            if owned:
-                customer["change"] = {"tag": owned[0]["tag"],
-                                      "server": owned[0]["server"]}
-                await _do_change(update, context, st, user, customer,
-                                 target)
-                state_mod.save(st)
-                return
-    # Troubleshooting again after the first steps failed (or asking
-    # for a swap while troubleshooting) -> offer today's trial keys
-    # FIRST and ask which server works; swap only after they answer.
-    # A plain /change is a direct order and still goes straight.
-    if ("swap_ask" in intents or "not_working" in intents) \
-            and was_troubleshooting and _has_key(st, user.id) \
-            and not customer.get("swap_trial"):
-        owned = _owned_keys(st, user.id)
-        if owned:
-            customer["change"] = {"tag": owned[0]["tag"],
-                                  "server": owned[0]["server"]}
-            customer["swap_trial"] = True
-            customer["swap_apologize"] = True
-            await _send_trial_keys(
-                update, context,
-                "အဆင်မပြေခဲ့တာ တောင်းပန်ပါတယ်ဗျ 🙏\n\n"
-                "ဒီနေ့ရဲ့ အစမ်းကီးလေးတွေနဲ့ အရင် စမ်းကြည့်ပေးပါဗျ — "
-                "ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါနော်၊ အဲ့ဆာဗာနဲ့ "
-                "လဲပေးပါ့မယ်ဗျ။")
-            state_mod.save(st)
-            return
-    # Plain key-change request -> straight to the swap flow after the
-    # ownership check (no troubleshooting first).
-    if "change_key" in intents:
-        await _start_change(update, context, st, user, customer)
-        return
-    text_months = detect_months(text)
-    text_server = detect_server(text)
-    # Delegation (v1.2.17): "အဆင်ပြေတာပေးပါ" while the bot is
-    # asking — expecting server defaults to SG, expecting key
-    # name uses the Telegram display name. The plan then flows
-    # normally (slip still required before any issue).
-    if "any_ok" in intents:
-        if customer.get("expecting") == "server" and not text_server:
-            text_server = "SG"
-            customer["server"] = "SG"
-            customer.pop("expecting", None)
-        elif customer.get("expecting") == "key_name":
-            customer["key_name"] = clean_tag_name(
-                customer.get("name") or "Customer", user.id)
-            customer.pop("expecting", None)
-            customer["plan_fresh"] = True
-    months = text_months or customer.get("months")
-    server = text_server or customer.get("server")
-    if months:
-        customer["months"] = months
-    if text_months:
-        # Fresh months (v1.2.1): stamped so a later server tap can
-        # tell THIS flow's months from a leftover value.
-        customer["months_ms"] = int(now_mm().timestamp() * 1000)
-    if server:
-        customer["server"] = server
-    # Credit flag: the customer asked for credit in an earlier message
-    # and is now completing the plan — the completed plan issues on
-    # credit instead of asking for a slip (see the ask_slip action).
-    # (v1.2.14) A credit DURATION question or a late-pay promise is
-    # NOT a credit ask: "အကြွေးတလအထိရတာလား" must never arm a
-    # later plan to issue on credit without a slip.
-    if "credit" in intents and "debt_ask" not in intents \
-            and "credit_duration" not in intents \
-            and "late_pay" not in intents:
-        customer["wants_credit"] = True
-    # Multi-key order (SBH II: "AungKaw SG 3လစာ" then "NayWin JP
-    # 1လစာ"): a NEW plan while a slip is awaited for an old one is
-    # a second order, not a replacement. Confirm BOTH + the combined
-    # total; the combined payment is escalated manually (on_photo
-    # 5c), never auto-issued.
-    if text_months and text_server and customer.get("awaiting_slip") \
-            and old_months and old_server \
-            and (text_months, text_server) != (old_months, old_server):
-        customer.setdefault("orders", []).append(
-            {"months": old_months, "server": old_server,
-             "name": old_key_name or customer.get("name", "")})
-        total = PLANS[text_months][1] + sum(
-            PLANS[o["months"]][1] for o in customer["orders"])
-        lines = ["ဟုတ်ကဲ့ဗျ 😊 ၂ ခုလုံး ထုတ်ပေးပါ့မယ်ဗျ —\n"]
-        for o in customer["orders"]:
-            lines.append(f"• {o.get('name', '')} — {o['server']} "
-                         f"{o['months']}လ — "
-                         f"{PLANS[o['months']][1]:,} ကျပ်")
-        lines.append(f"• {customer.get('key_name') or customer.get('name', '')} "
-                     f"— {text_server} {text_months}လ — "
-                     f"{PLANS[text_months][1]:,} ကျပ်")
-        lines.append(f"\nစုစုပေါင်း {total:,} ကျပ်ပါဗျ — slip လေး "
-                     f"ပို့ပေးပါဗျ 🙏")
-        await _send(update, context, "\n".join(lines))
+    # A question with no menu flow: log + forward to the owner,
+    # whatever step the customer is in (the step prompt below
+    # still shows, so they are never dead-ended).
+    is_question = _is_question(text)
+    if is_question and (customer.get("verified_slip")
+                        or customer.get("checking_slip")
+                        or customer.get("pending_owner")
+                        or customer.get("awaiting_slip")
+                        or expecting in ("server", "months")):
+        await _forward_unknown(context, st, user, customer, text)
+    # A verified slip is held, waiting only for the server choice:
+    # show the server buttons again (never chat about it).
+    if customer.get("verified_slip"):
+        await _send(update, context,
+                    "✅ Slip လေး အတည်ပြုပြီးပါပြီဗျ။ ဘယ် Server လေး ယူမလဲ ရွေးပေးပါနော် 👇",
+                    reply_markup=SERVER_KB)
         state_mod.save(st)
         return
-    # A verified slip is held and the server is now known -> issue at
-    # once (the Hisoka case: slip first, server named later). This
-    # comes BEFORE the awaiting_slip block: a "JP" answer to our
-    # server question is an answer, not small talk. The server must
-    # be named in THIS message (v1.1.1): a stale stored server plus
-    # small talk must never issue a key on its own.
-    if customer.get("verified_slip") and server and text_server:
-        held = customer["verified_slip"]
-        ocr = held.get("ocr") or {}
-        m = months or (AMOUNT_TO_MONTHS.get(ocr.get("amount_ks"))
-                       if ocr.get("amount_ks") in AMOUNT_TO_MONTHS
-                       else None)
-        if m:
-            customer.pop("verified_slip")
-            customer.pop("awaiting_slip", None)
-            customer.pop("checking_slip", None)
-            customer.pop("expecting", None)
-            await _issue_flow(update, context, st, user, customer, m,
-                              server, slip_ocr=ocr)
-            state_mod.save(st)
-            return
-    # ---- Flow state FIRST (v1.1 loop fix) ----
-    if customer.get("checking_slip"):
-        # ESCAPABLE (user 2026-12-03 04:38): a new buy / new flow
-        # breaks out of checking — the checked slip stays in
-        # /pending for the owner's /ok; only this conversation's
-        # flow state is freed. A fresh "ဝယ်မယ်" must never get the
-        # checking line. Fall through to the normal flow below.
-        if intents & _BREAKOUT_INTENTS or (text_months and text_server):
-            for k in ("checking_slip", "checking_since_ms",
-                      "checking_count", "checking_pressure",
-                      "pending_owner", "pending_count"):
-                customer.pop(k, None)
-        else:
-            # A real question (or gibberish) still gets a real
-            # answer while waiting — never the checking line
-            # (user 2026-12-03 04:36). The waiting state is untouched.
-            if await _answer_while_waiting(
-                    update, context, st, user, customer, intents, text,
-                    months, server, text_months, text_server):
-                return
-            # v1.2 (user 2026-12-03 04:28): the old code answered
-            # EVERY message with the SAME "စစ်နေတုန်းဗျ" line forever,
-            # because nothing ever resolved /pending and the owner
-            # was never told. So the line VARIES (round-robin, never
-            # twice in a row), and if the customer presses ("how
-            # long" twice) or 10 minutes pass with no owner decision,
-            # the bot says plainly that the slip needs a personal
-            # check — then stops answering every message with a
-            # checking line at all.
-            now_ms = int(now_mm().timestamp() * 1000)
-            since = customer.get("checking_since_ms") or now_ms
-            count = customer.get("checking_count", 0) + 1
-            customer["checking_count"] = count
-            if "how_long" in intents or "complaint" in intents:
-                customer["checking_pressure"] = \
-                    customer.get("checking_pressure", 0) + 1
-            pressure = customer.get("checking_pressure", 0)
-            if pressure >= 2 or now_ms - since >= 10 * 60 * 1000:
-                await _send(update, context, HONEST_CHECKING_LINE)
-                customer.pop("checking_slip", None)
-                customer["pending_owner"] = True
-                customer["pending_count"] = 0
-                state_mod.save(st)
-                return
-            variants = ["စစ်ကြည့်နေတုန်းပါဗျ — ခဏလေးစောင့်ပေးနော် 🙏",
-                        "ရတာနဲ့ ချက်ချင်း ကီးလေး ပို့ပေးပါ့မယ်ဗျ — ခနလေးနော် 😊",
-                        "စစ်နေပါပြီဗျ၊ ပြီးတာနဲ့ ပြောပေးပါ့မယ်နော် 🙏"]
-            await _send(update, context,
-                        variants[(count - 1) % len(variants)])
-            state_mod.save(st)
-            return
-    # The slip is with the owner for a personal check (the honest
-    # reply above already told the customer so): a real question
-    # still gets a real answer; small talk gets a brief rotating
-    # ack, never a fresh checking loop — but a REAL new intent
-    # (buy / change / not working / price) clears this and flows
-    # normally.
-    if customer.get("pending_owner"):
-        if await _answer_while_waiting(
-                update, context, st, user, customer, intents, text,
-                months, server, text_months, text_server,
-                allow_unknown=False):
-            return
-        small = {"ack", "unknown", "how_long", "greeting", "how_are_you",
-                 "complaint", "blessing", "goodnight"}
-        if intents <= small:
-            n = customer.get("pending_count", 0) + 1
-            customer["pending_count"] = n
-            variants = [
-                "ပိုင်ရှင် စစ်နေပါတယ်ဗျ — အတည်ပြုပြီးတာနဲ့ ကီးလေး "
-                "ရောက်လာမှာပါဗျ 🙏",
-                "ခနလေးနော် 😊 ပိုင်ရှင် အတည်ပြုပြီးတာနဲ့ ကီးလေး "
-                "ပို့ပေးပါ့မယ်ဗျ။"]
-            await _send(update, context, variants[(n - 1) % len(variants)])
-            state_mod.save(st)
-            return
-        customer.pop("pending_owner", None)
-    # A plan is chosen and a slip is awaited: acks / small talk get a
-    # one-line nudge, a paid claim gets asked for the photo, a
-    # "how long" gets the instant-issue promise. The full plan prompt
-    # is NEVER re-sent here.
+    if customer.get("checking_slip") or customer.get("pending_owner"):
+        await _send(update, context,
+                    "⏳ Slip လေး စစ်ဆေးနေတုန်းပါဗျ — ခဏလေး စောင့်ပေးပါနော် 🙏",
+                    reply_markup=MAIN_MENU)
+        state_mod.save(st)
+        return
     if customer.get("awaiting_slip"):
-        if "paid_claim" in intents:
-            await _send(update, context,
-                        "slip ပုံ မရောက်သေးဘူးဗျ — "
-                        "ပုံလေး ထပ်ပို့ပေးပါလား 🙏")
-            state_mod.save(st)
-            return
-        if "how_long" in intents:
-            await _send(update, context,
-                        "slip လေး ပို့ပေးရင် ချက်ချင်းထုတ်ပေးပါ့မယ်ဗျ 🙏")
-            state_mod.save(st)
-            return
-        # Classify FIRST and answer the customer's actual question
-        # (v1.1.1): the old block nudged EVERYTHING with "slip လေး
-        # ပို့ပေးနော် 🙏" — even questions and accusations. The nudge
-        # is ONLY for acks and plain small talk with no question
-        # content. A plan answer ("SG" / "3"), a price / server /
-        # greeting / who-are-you / scammer question, or a buy /
-        # trial / change intent falls through to decide() — the plan
-        # is kept. Gibberish ("Jjg", "korea", "xnxx") ALSO falls
-        # through (v1.2, user 2026-12-03 04:36/04:41): decide()'s
-        # unknown fallback answers it — the slip nudge must NEVER
-        # answer something the bot did not understand.
-        if not (text_months or text_server):
-            if "ack" in intents:
-                await _send(update, context, "slip လေး ပို့ပေးနော် 🙏")
-                state_mod.save(st)
-                return
-    ctx = _decide_ctx(st, user, customer, intents, text, text_months,
-                      text_server)
-    # Whether the plan was completed by the name answer
-    # (buy-for-other) — consumed here, so a later message cannot
-    # re-declare the same plan.
-    ctx["plan_fresh"] = bool(customer.pop("plan_fresh", None))
-    action, replies, plan_hint = decide(
-        customer, intents, months, server, None, ctx)
-    if action == "ask_slip" and customer.get("wants_credit") \
-            and months and server:
-        # The plan was completed after a credit ask: issue on credit
-        # at once INSTEAD of the slip request — the ask_slip replies
-        # must never be sent here, or the customer gets both "send
-        # the slip" and a key.
-        customer.pop("wants_credit", None)
-        await _issue_flow(update, context, st, user, customer,
-                          months, server, is_credit=True)
+        await _send(update, context,
+                    "ငွေလွှဲပြီးရင် Slip ပုံလေး ပို့ပေးပါနော် 🙏",
+                    reply_markup=PAYMENT_KB)
         state_mod.save(st)
         return
-    if action == "issue":
-        m, s = plan_hint
-        await _issue_flow(update, context, st, user, customer, m, s)
-    elif action == "issue_credit":
-        m, s = plan_hint
-        await _issue_flow(update, context, st, user, customer, m, s,
-                          is_credit=True)
-    elif action in ("swap_ask", "swap_issue"):
-        if action == "swap_issue":
-            _m, s = plan_hint
-            customer["change"] = {}
-            # Reuse the change flow with the stated server.
-            owned = _owned_keys(st, user.id)
-            if owned:
-                customer["change"] = {"tag": owned[0]["tag"],
-                                      "server": owned[0]["server"]}
-                await _do_change(update, context, st, user, customer, s)
-            else:
-                await _start_change(update, context, st, user, customer)
-        else:
-            await _start_change(update, context, st, user, customer)
-    elif action == "ai_reply":
-        # Pure unknown (v1.2.12, Gemini removed): the dictated
-        # fallback verbatim — no AI call is made anywhere.
-        await _send(update, context, replies[0] if replies else "")
-    elif action == "ai_reply_then_ask":
-        # Off-topic while a buy choice (server/months) is pending
-        # (v1.2.6, live test 2026-12-03 21:54; the ONLY path since
-        # v1.2.12, Gemini removed): a brief ack, then the pending
-        # question re-asked ONCE. The flow state is kept — expecting
-        # is not touched by this action (see the tracking below), so
-        # the next valid choice still completes the plan.
-        await _send(update, context, MID_FLOW_ACK)
-        if len(replies) > 1 and replies[1]:
-            await _send(update, context, replies[1])
-    elif action == "reply_then_ask":
-        # (v1.2.10) Rule-based answer + pending question re-ask — no
-        # AI call is ever made for this action. replies[0] is the
-        # rule answer (e.g. the payment details), replies[1] the
-        # pending question. Flow state is kept — expecting is not
-        # touched by this action, so the next valid choice still
-        # completes the plan.
-        for r in replies:
-            await _send(update, context, r)
-    elif action == "trial_keys":
-        # (v1.2.11) The bot's OWN trial keys, sent as code blocks —
-        # never a pointer to another chat's auto-reply.
-        await _send_trial_keys(
-            update, context,
-            replies[0] if replies else "အစမ်းကီးလေးတွေပါဗျ 😊",
-            closing="စမ်းပြီးရင် ဘယ်ဆာဗာ လိုင်းကောင်းလဲ ပြောပေးပါဗျ 🙏")
-    elif action == "escalate_reply":
-        # (v1.2.17) VLESS / refund / admin-handoff: warm reply to
-        # the customer + immediate owner alert + escalation log.
-        for r in replies:
-            await _send(update, context, r)
-        kind = ("vless" if "vless_ask" in intents else
-                "refund" if "refund" in intents else "admin_handoff")
-        log_escalation(kind, "escalated",
-                       os.path.dirname(state_mod.STATE_PATH))
-        await _alert_owner(context, st, user.id, customer, kind,
-                           f"{kind} မေးလာပါတယ်: {text[:80]}",
-                           "ဝယ်သူကို ပြန်ဖြေထားပြီး admin ကြည့်ဖို့ "
-                           "ပြောထားပါတယ်ဗျ")
-    elif action == "resend_key":
-        # (v1.2.17) "Key လေး ပို့ပေးပါဗျ" — re-send the latest
-        # bought key (link recovered from its panel). No bought
-        # key on record: ask for the slip, never invent one.
-        owned = _owned_keys(st, user.id)
-        link = None
-        if owned:
-            latest = owned[-1]
-            try:
-                link = await asyncio.to_thread(
-                    panels.recover_link, latest["server"],
-                    latest["tag"], PANEL_PASSWORD)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("resend recover_link failed: %s", exc)
-        if link:
-            await _send(update, context,
-                        "ဟုတ်ကဲ့ဗျ 😊 ကီးလေး ပြန်ပို့ပေးလိုက်ပါပြီနော် 🙏")
-            await _send_key(context, update.effective_chat.id, link)
-        elif owned:
-            await _send(update, context,
-                        "ခဏလေးစောင့်ပေးနော် 🙏 ကီးလေး စစ်ပြီး "
-                        "ပြန်ပို့ပေးပါ့မယ်ဗျ။")
-            await _alert_owner(context, st, user.id, customer,
-                               "resend_failed",
-                               f"{owned[-1]['tag']} link ပြန်ယူမရဘူး",
-                               "ဝယ်သူကို စောင့်ခိုင်းထားပါတယ်ဗျ")
-        else:
-            await _send(update, context,
-                        "ဟုတ်ကဲ့ဗျ 😊 ဝယ်ထားတဲ့ slip လေး "
-                        "ပို့ပေးပါဗျ — စစ်ပြီးတာနဲ့ ကီးလေး "
-                        "ပို့ပေးပါ့မယ်နော် 🙏")
-    else:
-        for r in replies:
-            await _send(update, context, r)
-        if action == "ask_server":
-            await _send(update, context,
-                        "ဘယ်ဆာဗာလေး ယူမလဲနော် — ရွေးပေးပါဗျ 👇",
-                        reply_markup=SERVER_KB)
-        elif action == "ask_months":
-            await _send(update, context,
-                        "ဘယ်နှစ်လယူမလဲနော် — ရွေးပေးပါဗျ 👇",
-                        reply_markup=MONTHS_KB)
-    # Track what we just asked, so a bare "JP" / "3လ" answer is
-    # recognised once — and only once.
-    if action == "ask_slip":
-        customer["awaiting_slip"] = True
-        customer["checking_slip"] = False
-        customer.pop("expecting", None)
-    elif action == "ask_server":
-        customer["expecting"] = "server"
-    elif action == "ask_months":
-        customer["expecting"] = "months"
-    elif action == "ask_key_name":
-        customer["expecting"] = "key_name"
-    # Track what we just asked, so a bare "JP" / "3လ" answer is
-    # recognised once — and only once.
-    if action == "ask_slip":
-        customer["awaiting_slip"] = True
-        customer["checking_slip"] = False
-        customer.pop("expecting", None)
-    elif action == "ask_server":
-        customer["expecting"] = "server"
-    elif action == "ask_months":
-        customer["expecting"] = "months"
-    # Learning log (v1.1): an unhandled message is teaching material
-    # for the daily job — anonymized text only, crash-proof. A bare
-    # plan answer ("SG" / "3") is not unknown — it advanced the flow.
-    if intents == {"unknown"} and action != "ask_slip" \
-            and not (text_months or text_server):
-        log_unknown_phrase(text, os.path.dirname(state_mod.STATE_PATH))
+    if expecting == "server":
+        await _send(update, context, "ဘယ် Server လေး ယူမလဲဗျ — ရွေးပေးပါနော် 👇",
+                    reply_markup=SERVER_KB)
+        state_mod.save(st)
+        return
+    if expecting == "months":
+        await _send(update, context, "ဘယ်နှစ်လ ယူမလဲဗျ — သက်တမ်းလေး ရွေးပေးပါနော် 👇",
+                    reply_markup=MONTHS_KB)
+        state_mod.save(st)
+        return
+    if is_question:
+        await _forward_unknown(context, st, user, customer, text)
+        await _send(update, context,
+                    "အဲ့ဒါလေးတော့ ကျွန်တော် သေချာ မဖြေနိုင်သေးဘူးဗျ 🙏\n\n"
+                    "Admin ကို မေးပေးထားပါတယ်နော် — ပြန်ဆက်သွယ်ပေးပါ့မယ်ဗျ။\n"
+                    "အောက်က Menu လေးကနေလည်း လိုချင်တာလေး ရွေးနိုင်ပါတယ်နော်၊ "
+                    "Admin နဲ့ တိုက်ရိုက် ပြောချင်ရင်လည်း ခလုတ်လေး "
+                    "နှိပ်ပေးပါဗျ 😊",
+                    reply_markup=UNKNOWN_KB)
+        state_mod.save(st)
+        return
+    await _send(update, context, FREE_TEXT_LINE, reply_markup=MAIN_MENU)
     state_mod.save(st)
 
 
-async def _handle_refusal(update, context, st, user, customer):
-    """Refusal: delete unpaid credit keys, cancel the debt."""
-    q = st.get("credit_queue", [])
-    deleted = []
-    for e in [x for x in q if x.get("buyer_user_id") == user.id
-              and not x.get("paid") and not x.get("deleted")]:
-        await asyncio.to_thread(
-            panels.delete_on_server, e["server"], e["key_tag"],
-            PANEL_PASSWORD)
-        e["deleted"] = True
-        deleted.append(e["key_tag"])
-        log.info("refusal: deleted credit key %s", e["key_tag"])
-    state_mod.save(st)
-    if deleted:
-        await _alert_owner(context, st, user.id, customer,
-                           "refusal",
-                           f"အကြွေးငြင်း — {', '.join(deleted)} ပိတ်လိုက်ပါပြီ",
-                           "အကြွေး ဖျက်လိုက်ပြီး ဝယ်သူကို ပြောထားပါတယ်ဗျ")
+async def _status_edit(context, chat_id, status_msg, text,
+                       reply_markup=None):
+    """Edit the slip status message to its result; fall back to a
+    fresh message if the edit fails (deleted / too old)."""
+    if status_msg is not None:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id,
+                text=text, reply_markup=reply_markup)
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(chat_id=chat_id, text=text,
+                                   reply_markup=reply_markup)
 
 
 async def on_photo(update, context):
@@ -1904,6 +1628,25 @@ async def on_photo(update, context):
     message = update.effective_message
     customer = _customer(st, user)
     await _react(message)
+    # v1.3.0: status message the moment a photo arrives; it is
+    # edited to the result (✅ / ❌ / ⏳) when checking finishes.
+    # A non-slip photo edits it to "send a slip photo" — no
+    # pending entry is created for those (gate below unchanged).
+    try:
+        status_msg = await context.bot.send_message(
+            chat_id=update.effective_chat.id, text=SLIP_CHECKING_LINE)
+    except Exception:
+        status_msg = None
+
+    async def _reject(*args, **kwargs):
+        result = await _fraud_reject(*args, **kwargs)
+        await _status_edit(
+            context, update.effective_chat.id, status_msg,
+            "❌ Slip လေး အတည်မပြုနိုင်သေးဘူးဗျ။ အကြောင်းရင်းလေးကို အောက်မှာ "
+            "ကြည့်ပေးပါနော် — Slip အသစ်လေး ပို့ပေးပါဗျ 🙏",
+            reply_markup=PAYMENT_KB)
+        return result
+
     caption = message.caption or ""
     months = detect_months(caption) or customer.get("months")
     server = detect_server(caption) or customer.get("server")
@@ -1925,9 +1668,10 @@ async def on_photo(update, context):
         await tg_file.download_to_drive(path)
     except Exception as exc:  # noqa: BLE001
         log.warning("photo download failed: %s", exc)
-        await _send(update, context,
-                    "တောင်းပန်ပါတယ်ဗျ 🙏 ပုံလေး ဒေါင်းလို့ မရဘူးဖြစ်နေပါတယ် — "
-                    "ပုံလေး ပြန်ပို့ပေးပါဗျ။")
+        await _status_edit(context, update.effective_chat.id,
+                           status_msg,
+                           "❌ ပုံလေး ဖတ်မရဘူးဖြစ်နေပါတယ်ဗျ 🙏 Slip ပုံလေး ပြန်ပို့ပေးပါနော်။",
+                           reply_markup=PAYMENT_KB)
         return
     ocr = await asyncio.to_thread(ocr_slip, path)
     kind = classify_photo(ocr)
@@ -1938,21 +1682,22 @@ async def on_photo(update, context):
         # (v1.1.1). Acknowledge it and keep troubleshooting (or offer
         # the swap) — never ask for a slip here.
         customer["checking_slip"] = False
-        await _send(update, context,
-                    "screenshot လေး ရပါပြီဗျ 😊 ကျေးဇူးတင်ပါတယ်နော် 🙏\n\n"
-                    "app ထဲမှာ ကီးလေး ချိတ်ထားတာ မြင်ရလားဗျ — "
-                    "စိမ်းနေလား၊ နီနေလား။ ချိတ်ပြီး သုံးလို့ ရလား၊ "
-                    "နှေးနေတာလားဆိုတာလေး ပြောပေးပါနော်။\n\n"
-                    "အဆင်မပြေသေးရင် /change လို့ ရိုက်ပြီး ကီးအသစ်နဲ့ "
-                    "လဲပေးပါ့မယ်ဗျ 🙏")
+        await _status_edit(context, update.effective_chat.id,
+                           status_msg,
+                           "Screenshot လေး လက်ခံရရှိပါပြီဗျ 😊\n\n"
+                           "Server ပြောင်းချင်ရင် /change လေး သုံးပေးပါနော်။ "
+                           "Admin နဲ့ ပြောချင်ရင် /help ကနေ ဆက်သွယ်နိုင်ပါတယ်ဗျ။",
+                           reply_markup=MAIN_MENU)
         state_mod.save(st)
         return
     if kind == "screenshot":
         # An Outline-app screenshot, not a slip — troubleshoot.
         customer["awaiting_slip"] = bool(months and server)
-        await _send(update, context,
-                    "ဒါက app ရဲ့ screenshot လေးဖြစ်နေပါတယ်ဗျ 😊\n\n"
-                    "slip (ငွေလွှဲပြေစာ) ပုံလေးကို ပို့ပေးပါဗျ 🙏")
+        await _status_edit(context, update.effective_chat.id,
+                           status_msg,
+                           "❌ ဒါက Slip ပုံလေး မဟုတ်ဘူးဗျ 😊 "
+                           "ငွေလွှဲပြေစာ (Slip) ပုံလေး ပို့ပေးပါနော် 🙏",
+                           reply_markup=PAYMENT_KB)
         state_mod.save(st)
         return
     # Slip-evidence gate (v1.2, user 2026-12-03 04:41): a Telegram
@@ -1962,9 +1707,11 @@ async def on_photo(update, context):
     # The "slip received, checking" message only ever fires for a
     # photo that actually looks like a slip.
     if not looks_like_slip(ocr):
-        await _send(update, context,
-                    "ဒါ slip ပုံမဟုတ်ဘူးဗျ — ငွေလွှဲပြေစာ (slip) ပုံလေး "
-                    "ပို့ပေးပါဗျ 🙏")
+        await _status_edit(context, update.effective_chat.id,
+                           status_msg,
+                           "❌ ဒါက Slip ပုံလေး မဟုတ်ဘူးဗျ 😊 "
+                           "ငွေလွှဲပြေစာ (Slip) ပုံလေး ပို့ပေးပါနော် 🙏",
+                           reply_markup=PAYMENT_KB)
         state_mod.save(st)
         return
     # A photo arrived: verification is now in progress. Texts that
@@ -2014,7 +1761,7 @@ async def on_photo(update, context):
         tid = sorted(qr)[0] if qr else None
         if tid:
             customer["pending_qr_tid"] = tid
-        await _fraud_reject(
+        await _reject(
             update, context, st, user, customer, ocr, path, "fraud_bare_qr",
             "BARE QR — amount/recipient/date missing",
             "QR လေး ရပါပြီဗျ — ဒါပေမယ့် ငွေပမာဏ ပါတဲ့ slip "
@@ -2025,7 +1772,7 @@ async def on_photo(update, context):
     if ocr.get("qr_expired"):
         log.warning("slip rejected: expired QR (exp %s) user %s",
                     ocr.get("qr_exp_date"), user.id)
-        await _fraud_reject(
+        await _reject(
             update, context, st, user, customer, ocr, path,
             "fraud_expired_qr",
             f"EXPIRED QR (exp {ocr.get('qr_exp_date')})",
@@ -2045,7 +1792,7 @@ async def on_photo(update, context):
         ocr["confident"] = False
         log.warning("slip rejected: reused txn %s (extracted %s) user %s",
                     known, sorted(all_txns), user.id)
-        await _fraud_reject(
+        await _reject(
             update, context, st, user, customer, ocr, path, "fraud_reused",
             f"REUSED TXN {known} (extracted {','.join(sorted(all_txns))})",
             "ဒီ slip နံပါတ်လေးနဲ့ ကီးထုတ်ပြီးသားဖြစ်နေပါတယ်ဗျ — "
@@ -2056,7 +1803,7 @@ async def on_photo(update, context):
     if ocr.get("qr_check") == "mismatch":
         ocr["confident"] = False
         log.warning("slip rejected: QR txn mismatch user %s", user.id)
-        await _fraud_reject(
+        await _reject(
             update, context, st, user, customer, ocr, path,
             "fraud_mismatch", "QR TXN MISMATCH",
             "QR နံပါတ် မကိုက်ဘူးဗျ — slip ပုံအပြည့်လေး "
@@ -2067,7 +1814,7 @@ async def on_photo(update, context):
     if ocr.get("qr_date_mismatch"):
         ocr["confident"] = False
         log.warning("slip rejected: QR date mismatch user %s", user.id)
-        await _fraud_reject(
+        await _reject(
             update, context, st, user, customer, ocr, path,
             "fraud_date_mismatch", "QR DATE MISMATCH",
             "QR ရက်စွဲနဲ့ ပုံပေါ်က ရက်စွဲ မကိုက်ဘူးဗျ — "
@@ -2084,11 +1831,13 @@ async def on_photo(update, context):
         customer["awaiting_slip"] = True
         extra = ""
         if _has_key(st, user.id):
-            extra = " ကီးလေးကတော့ သုံးလို့ရနေပြီဗျ 😊"
-        await _send(update, context,
-                    "ပို့ပေးတဲ့ slip လေးက ကီးဖိုး လွှဲထားတဲ့ slip မဟုတ်ဘူးဗျ — "
-                    "မှားပို့မိတာနေမယ်ဗျ 🙏 ကီးဖိုး လွှဲထားတဲ့ slip အမှန်လေး "
-                    f"ပြန်ပို့ပေးပါဗျ။{extra}")
+            extra = " လက်ရှိ Key ကို ဆက်သုံးနိုင်ပါတယ်။"
+        await _status_edit(context, update.effective_chat.id,
+                           status_msg,
+                           "❌ ဒီ Slip လေးက Key ဖိုး လွှဲထားတဲ့ Slip "
+                           f"မဟုတ်ဘူးဗျ — မှားပို့မိတာနေမယ်နော် 🙏 "
+                           f"Slip အမှန်လေး ပြန်ပို့ပေးပါဗျ။{extra}",
+                           reply_markup=PAYMENT_KB)
         state_mod.save(st)
         return
     # (5c) Multi-key order (SBH II: two keys, one payment) — the
@@ -2117,9 +1866,12 @@ async def on_photo(update, context):
                 f"ထုတ်ပေးလို့ရသလို၊ /no {pid} နဲ့ မထုတ်ဘူးလို့လည်း "
                 f"ပြောလို့ရပါဗျ")
             customer["checking_slip"] = False
-            await _send(update, context,
-                        "ကီး ၂ ခုစာ ဖြစ်နေလို့ ပိုင်ရှင်ကို စစ်ခိုင်းထားပါတယ်ဗျ — "
-                        "ခဏလေးစောင့်ပေးနော် 🙏")
+            await _status_edit(context, update.effective_chat.id,
+                               status_msg,
+                               "⏳ Slip လေး လက်ခံရရှိပါပြီဗျ။ Key ၂ ခုစာ "
+                               "ဖြစ်နေလို့ Admin ကိုယ်တိုင် "
+                               "စစ်ဆေးနေပါတယ်နော် — ခဏလေး စောင့်ပေးပါဗျ 🙏",
+                               reply_markup=MAIN_MENU)
             state_mod.save(st)
             return
     # (6) Genuinely unclear (blurry / unreadable, no fraud signal) —
@@ -2152,10 +1904,12 @@ async def on_photo(update, context):
         # verifying the slip — the old line promised a key ("ရတာနဲ့
         # ကီးလေး ပို့ပေးပါ့မယ်") while the slip sat undecided, so
         # from the buyer's side the bot went silent after the ack.
-        await _send(update, context,
-                    "slip လေး လက်ခံရရှိပါပြီဗျ၊ ကျေးဇူးတင်ပါတယ်ဗျ 🙏\n\n"
-                    "ပိုင်ရှင် ကိုယ်တိုင် စစ်ပေးနေပါတယ်ဗျ — အတည်ပြုပြီးတာနဲ့ "
-                    "ကီးလေး ချက်ချင်း ပို့ပေးပါ့မယ်၊ ခဏလေးစောင့်ပေးနော်။")
+        await _status_edit(context, update.effective_chat.id,
+                           status_msg,
+                           "⏳ Slip လေး လက်ခံရရှိပါပြီဗျ။ Admin ကိုယ်တိုင် "
+                           "စစ်ဆေးနေပါတယ်နော် — အတည်ပြုပြီးတာနဲ့ Key လေး "
+                           "ချက်ချင်း ပို့ပေးပါ့မယ်ဗျ၊ ခဏလေး စောင့်ပေးပါနော် 🙏",
+                           reply_markup=MAIN_MENU)
         pid = await _escalate(update, context, st, user, customer,
                               ("NEAR-MATCH TXN "
                                f"{sorted(near)[0]} — possible OCR misread "
@@ -2202,6 +1956,11 @@ async def on_photo(update, context):
         down = st.get("server_down", {})
         if s in down:
             up = [x for x in ("SG", "TH", "JP") if x not in down]
+            await _status_edit(context, update.effective_chat.id,
+                               status_msg,
+                               "✅ Slip လေး အတည်ပြုပြီးပါပြီဗျ။ Server လေး "
+                               "update လုပ်နေတုန်းမို့ ခဏလေး စောင့်ပေးပါနော် 🙏",
+                               reply_markup=MAIN_MENU)
             await _send(update, context,
                         server_down_message(customer.get("form"), s, up))
             # (v1.2.11) The down message promises the trial keys in
@@ -2218,8 +1977,27 @@ async def on_photo(update, context):
                 "notified_ms": int(now_mm().timestamp() * 1000)})
             state_mod.save(st)
             return
-        await _issue_flow(update, context, st, user, customer, m, s,
-                          slip_ocr=ocr)
+        ok, note = await _issue_flow(update, context, st, user,
+                                     customer, m, s, slip_ocr=ocr)
+        if ok:
+            await _status_edit(context, update.effective_chat.id,
+                               status_msg,
+                               "✅ Slip လေး အတည်ပြုပြီးပါပြီဗျ။ "
+                               "Key လေး ပို့ပေးလိုက်ပါပြီနော် 🙏",
+                               reply_markup=MAIN_MENU)
+        elif note == "issue_failed":
+            await _status_edit(context, update.effective_chat.id,
+                               status_msg,
+                               "⏳ Slip လေး အတည်ပြုပြီးပါပြီဗျ။ Key ထုတ်တဲ့နေရာမှာ "
+                               "အဆင်မပြေဖြစ်နေလို့ Admin ကို "
+                               "အကြောင်းကြားထားပါတယ်နော် — ခဏလေး စောင့်ပေးပါဗျ 🙏",
+                               reply_markup=MAIN_MENU)
+        else:
+            await _status_edit(context, update.effective_chat.id,
+                               status_msg,
+                               "❌ Slip လေး အတည်မပြုနိုင်သေးဘူးဗျ။ အကြောင်းရင်းလေးကို "
+                               "အောက်မှာ ကြည့်ပေးပါနော် — Slip အသစ်လေး ပို့ပေးပါဗျ 🙏",
+                               reply_markup=PAYMENT_KB)
     else:
         # Server (or months) still missing — hold the VERIFIED slip so
         # a later "JP" / "လွှဲပြီးပြီ" issues it at once, and wait
@@ -2236,13 +2014,20 @@ async def on_photo(update, context):
         customer["verified_slip"] = {"ocr": held_ocr, "months": months}
         customer["checking_slip"] = False
         customer["awaiting_slip"] = True
-        for r in replies:
-            await _send(update, context, r)
-        if action == "ask_server":
+        if action == "ask_months":
+            customer["expecting"] = "months"
+            await _status_edit(context, update.effective_chat.id,
+                               status_msg,
+                               "✅ Slip လေး အတည်ပြုပြီးပါပြီဗျ။ "
+                               "ဘယ်နှစ်လ ယူမလဲ ရွေးပေးပါနော် 👇",
+                               reply_markup=MONTHS_KB)
+        else:
             customer["expecting"] = "server"
-            await _send(update, context,
-                        "ဘယ်ဆာဗာလေး ယူမလဲနော် — ရွေးပေးပါဗျ 👇",
-                        reply_markup=SERVER_KB)
+            await _status_edit(context, update.effective_chat.id,
+                               status_msg,
+                               "✅ Slip လေး အတည်ပြုပြီးပါပြီဗျ။ "
+                               "ဘယ် Server လေး ယူမလဲ ရွေးပေးပါနော် 👇",
+                               reply_markup=SERVER_KB)
     state_mod.save(st)
 
 
@@ -2481,7 +2266,7 @@ async def expiry_job(context):
                     chat_id=uid,
                     text=f"မင်္ဂလာပါဗျ 😊 {k['tag']} ({k['server']}) "
                          f"ကီးလေး သက်တမ်း ၃ ရက် လိုပါတော့တယ်နော် — "
-                         f"သက်တမ်းတိုးချင်ရင် ပြောပေးပါဗျ 🙏")
+                         f"သက်တမ်းတိုးချင်ရင် /renew လေး နှိပ်ပေးပါနော် 🙏")
                 k["reminded_3d"] = True
                 changed = True
             except Exception:
@@ -2492,7 +2277,7 @@ async def expiry_job(context):
                     chat_id=uid,
                     text=f"မင်္ဂလာပါဗျ 😊 {k['tag']} ({k['server']}) "
                          f"ကီးလေး မနက်ဖြန် သက်တမ်းကုန်ပါတော့မယ်နော် — "
-                         f"သက်တမ်းတိုးချင်ရင် ပြောပေးပါဗျ 🙏")
+                         f"သက်တမ်းတိုးချင်ရင် /renew လေး နှိပ်ပေးပါနော် 🙏")
                 k["reminded_1d"] = True
                 changed = True
             except Exception:
@@ -2584,6 +2369,10 @@ def build_app():
     app.bot_data["state"] = state_mod.load()
     app.bot_data["started_at"] = time.time()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("buy", cmd_buy))
+    app.add_handler(CommandHandler("renew", cmd_renew))
+    app.add_handler(CommandHandler("trial", cmd_trial))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CommandHandler("mykeys", cmd_mykeys))

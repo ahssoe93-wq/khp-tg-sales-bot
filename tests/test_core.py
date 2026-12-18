@@ -2744,13 +2744,13 @@ class TestTeachingV1217(unittest.TestCase):
 
 
 class TestSalesServersV1218(unittest.TestCase):
-    """v1.2.18 — sales servers matched to the live Family Panel:
+    """v1.3.0 — sales servers matched to the live Family Panel:
     SG PRE6S (3X-UI), TH TH157-OUTLINE (Marzban), JP PRE2J (3X-UI).
     Standing rule: Panel server update/add -> bot update/add too."""
 
     def test_panels_match_family_panel_sales_servers(self):
         from bot.config import PANELS, VERSION
-        self.assertEqual(VERSION, "1.2.18")
+        self.assertEqual(VERSION, "1.3.0")
         self.assertEqual(PANELS["SG"]["label"], "PRE6S (SG)")
         self.assertEqual(PANELS["SG"]["kind"], "xui")
         self.assertEqual(PANELS["SG"]["share_host"],
