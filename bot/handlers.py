@@ -732,7 +732,8 @@ async def _fraud_reject(update, context, st, user, customer, ocr, path,
 
 
 def _trial_links_current():
-    """Trial links are rotated by the owner himself. Only ship
+    """Trial links are rotated daily at midnight by Muse
+    (Panel-issued SaleBotTrial keys, see TRIAL-ROTATION.md). Only ship
     them when they sit on the CURRENT sales servers (share host
     matches PANELS) — stale links on old servers must never go
     to customers (2026-12-19 02:50: 3-day trial command)."""

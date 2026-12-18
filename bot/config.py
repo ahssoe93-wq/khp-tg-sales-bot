@@ -46,13 +46,9 @@ FORWARDER_PATH = os.environ.get(
 # Telegram Business auto-reply (read from away_msg.json 2026-12-03).
 # The owner rotates these himself; update here when he rotates them.
 TRIAL_LINKS = {
-    "SG": ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpLRUNTaGlhdktUOTR4YWlXSEs5UFNB"
-           "@khp-pre8s.hi-hi.giize.com:1081#SG"),
-    "JP": ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpkZTE1NDZkNzI1YmE0N2IxOGQ5Njlj"
-           "NjBjNzkyNWM3NA@pre4j-telegram-khp25-viber-09773510813."
-           "thankyouall.giize.com:1080?type=tcp#JP"),
-    "TH": ("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpJWU0zckVsbW1kYkk4cVQ4SDhPSjFB"
-           "@th-xi.giize.com:1081#TH"),
+    "SG": 'ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTo5NDNhYTFkZDdmMjk0NzMzOWJhODM4YzQzY2ZhZWMwZQ@khp-pre6s.hi-hi.giize.com:1080?type=tcp#SaleBotTrialSG_200GB_22_12_2026',
+    "JP": 'ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTo2ZjM2OWQxN2FiMGM0ODdhYTk0N2M2YTk3Nzg5MmNmZA@khp-pre2j-telegram-khp25-viber-09773510813.thankyouall.giize.com:1080?type=tcp#SaleBotTrialJP_200GB_22_12_2026',
+    "TH": 'ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTo3NmEzZWs3OHRpdXFxdTY0@th157.premiumx.giize.com:1081#SaleBotTrialTH_200GB_22_12_2026',
 }
 
 # Sales servers ONLY — never SG-Gift / JP-Gift.

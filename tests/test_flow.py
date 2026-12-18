@@ -213,16 +213,22 @@ class FlowTestCase(unittest.TestCase):
 
 class TestStartTrialCopy(FlowTestCase):
     def test_stale_trial_links_not_shipped(self):
-        # Configured trial links sit on OLD servers (PRE8S/PRE4J/
-        # TH-XI), not the current sales servers — /trial must not
-        # ship them; it says temporarily unavailable + menu.
-        self.assertFalse(handlers._trial_links_current())
-        asyncio.run(handlers.cmd_trial(self._update("/trial"), self.ctx))
+        # Stale trial links on OLD servers must never ship; /trial
+        # says temporarily unavailable + menu. (Configured links
+        # are rotated daily and sit on current sales servers.)
+        stale = {srv: f"ss://x@old-{srv.lower()}.example.com:1081#{srv}"
+                 for srv in ("SG", "JP", "TH")}
+        with mock.patch.dict(handlers.TRIAL_LINKS, stale):
+            self.assertFalse(handlers._trial_links_current())
+            asyncio.run(handlers.cmd_trial(self._update("/trial"), self.ctx))
         text = self.bot.sent[-1][1]
         self.assertIn("အစမ်းကီး (၃ ရက်)", text)
         self.assertIn("မရသေးဘူး", text)
-        for link in TRIAL_LINKS.values():
+        for link in stale.values():
             self.assertNotIn(link, text)
+
+    def test_configured_trial_links_are_current(self):
+        self.assertTrue(handlers._trial_links_current())
 
     def test_current_trial_links_sent_as_code_blocks(self):
         fresh = {}
