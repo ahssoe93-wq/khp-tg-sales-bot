@@ -22,8 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from bot import handlers, panels, state as state_mod  # noqa: E402
-from bot.config import (BOT_TOKEN, LOG_PATH, STATE_PATH,  # noqa: E402
-                        VERSION)
+from bot.config import (BOT_TOKEN, IS_WWW, LOG_PATH, PLANS,  # noqa: E402
+                        STATE_PATH, VERSION, VERSION_LABEL)
 from bot.sales_core import _qr_payload, ocr_slip, txn_counts, used_txns  # noqa: E402
 
 
@@ -45,7 +45,8 @@ def setup_logging():
 def dry_run():
     """Self-test: OCR + fraud checks on the real Hein Htet slip, plus
     read-only panel logins. Nothing is created, sent or written."""
-    print("== KHP sales bot dry-run self-test ==")
+    print("== %s dry-run self-test =="
+          % ("KHP sales bot" if not IS_WWW else VERSION_LABEL))
     ok = True
 
     def check(name, cond):
@@ -54,7 +55,11 @@ def dry_run():
         ok = ok and bool(cond)
 
     slip = os.path.join(HERE, "tests", "test_slip_heinh_tet.jpg")
-    if not os.path.exists(slip):
+    if IS_WWW:
+        # The fixture slip is a KHP-payee receipt; WWW payees
+        # differ, so the OCR checks below cannot pass there.
+        print("  SKIP slip test (KHP fixture, WWW instance)")
+    elif not os.path.exists(slip):
         print("  SKIP slip test (tests/test_slip_heinh_tet.jpg missing)")
     else:
         r = ocr_slip(slip)
@@ -98,7 +103,7 @@ def dry_run():
 
     # Issue path in dry-run (no panel calls).
     plan = {"tag": "__khp_bot_selftest__", "server": "SG",
-            "total_gb": 400 * 1073741824, "marzban_expire": 0,
+            "total_gb": PLANS[1][0], "marzban_expire": 0,
             "xui_expiry_ms": 0}
     ok_issue, link, _err = panels.issue_key(plan, None, True)
     check("issue_key dry-run path", ok_issue and link.startswith("<key"))
@@ -123,7 +128,8 @@ def main():
     if not BOT_TOKEN:
         print("BOT_TOKEN not set — copy .env.example to .env and fill it in.")
         return 2
-    log.info("starting KHP sales bot v%s (pid %s, state: %s)",
+    log.info("starting %s v%s (pid %s, state: %s)",
+             "KHP sales bot" if not IS_WWW else VERSION_LABEL,
              VERSION, os.getpid(), STATE_PATH)
     # v1.2.12: the AI talk layer (Gemini) was removed by user
     # order — the bot is pure rules. Plain log line, not an error;
