@@ -1,0 +1,19 @@
+[Unit]
+Description=WWW Telegram sales bot (reseller instance)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/khp-sales-bot
+EnvironmentFile=/opt/www-sales-bot/.env
+EnvironmentFile=/opt/www-sales-bot/trial-links.env
+ExecStart=/opt/khp-sales-bot/venv/bin/python bot.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/www-sales-bot/data/bot.log
+StandardError=append:/opt/www-sales-bot/data/bot.log
+
+[Install]
+WantedBy=multi-user.target
