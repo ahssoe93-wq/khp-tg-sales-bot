@@ -39,9 +39,11 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from . import panels, state as state_mod
-from .config import (AMOUNT_TO_MONTHS, GB, OWNER_ID, PANELS,
-                     PAY_KPAY, PAY_WAVE, PLANS, SERVER_FLAGS,
-                     TRIAL_LINKS, VERSION)
+from .config import (ADMIN_ID, AMOUNT_TO_MONTHS, BOT_DISPLAY, GB,
+                     IS_WWW, OWNER_ID, OWNER_USERNAME, PANELS,
+                     PAY_KPAY, PAY_WAVE, PAYMENT_METHODS, PLANS,
+                     RECIPIENT_TO_PAY, SERVER_FLAGS, TRIAL_LINKS,
+                     VERSION, VERSION_LABEL)
 from .sales_core import (MM, CREDIT_DAYS, HOW_TO_TG, MONTHS_FRESH_MS, check_slip_fraud,
                          classify_photo,
                          clean_tag_name, count_escalations_today, decide,
@@ -86,16 +88,21 @@ SERVER_KB = InlineKeyboardMarkup([
     _CANCEL_ROW,
 ])
 
-MONTHS_KB = InlineKeyboardMarkup([
-    [InlineKeyboardButton("၁ လ 400GB — ၄,၀၀၀ ကျပ်", callback_data="buy:m:1")],
-    [InlineKeyboardButton("၂ လ 1000GB — ၇,၀၀၀ ကျပ်", callback_data="buy:m:2")],
-    [InlineKeyboardButton("၃ လ 1500GB — ၁၀,၀၀၀ ကျပ်", callback_data="buy:m:3")],
-    [InlineKeyboardButton("၄ လ 2000GB — ၁၃,၀၀၀ ကျပ်", callback_data="buy:m:4")],
-    [InlineKeyboardButton("၅ လ 2500GB — ၁၆,၀၀၀ ကျပ်", callback_data="buy:m:5")],
-    [InlineKeyboardButton("၆ လ 3000GB — ၁၈,၀၀၀ ကျပ်", callback_data="buy:m:6")],
-    [InlineKeyboardButton("⬅️ နောက်သို့", callback_data="buy:back:server"),
-     InlineKeyboardButton("❌ ပယ်ဖျက်မယ်", callback_data="buy:cancel")],
-])
+
+def _months_kb():
+    rows = [[InlineKeyboardButton(
+        f"{myanmar_digits(m)} လ {PLANS[m][0] // GB}GB — "
+        f"{myanmar_digits(f'{PLANS[m][1]:,}')} ကျပ်",
+        callback_data=f"buy:m:{m}")] for m in sorted(PLANS)]
+    rows.append(
+        [InlineKeyboardButton("⬅️ နောက်သို့",
+                              callback_data="buy:back:server"),
+         InlineKeyboardButton("❌ ပယ်ဖျက်မယ်",
+                              callback_data="buy:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+MONTHS_KB = _months_kb()
 
 NAME_KB = InlineKeyboardMarkup([
     [InlineKeyboardButton("✅ ဒီနာမည်ပဲ သုံးမယ်", callback_data="name:use")],
@@ -119,7 +126,7 @@ UNKNOWN_KB = InlineKeyboardMarkup(
         InlineKeyboardButton("📩 Admin နဲ့ တိုက်ရိုက်ပြောမယ်",
                              callback_data="menu:support")]])
 
-MENU_TEXT = ("🤖 KHP - 25 BOT\n\nမင်္ဂလာပါဗျ 😊 "
+MENU_TEXT = (f"🤖 {BOT_DISPLAY}\n\nမင်္ဂလာပါဗျ 😊 "
              "အောက်က Menu လေးကနေ လိုချင်တာလေး ရွေးပေးပါနော်။")
 FREE_TEXT_LINE = ("ဟုတ်ကဲ့ဗျ 😊 အောက်က Menu လေးကနေ "
                   "လိုချင်တာလေး ရွေးပေးပါနော်။")
@@ -151,18 +158,15 @@ OWNER_COMMANDS = CUSTOMER_COMMANDS + [
 
 
 def _price_text():
-    return ("💰 ဈေးနှုန်း\n\n"
-            "၁ လ 400GB — ၄,၀၀၀ ကျပ်\n"
-            "၂ လ 1000GB — ၇,၀၀၀ ကျပ်\n"
-            "၃ လ 1500GB — ၁၀,၀၀၀ ကျပ်\n"
-            "၄ လ 2000GB — ၁၃,၀၀၀ ကျပ်\n"
-            "၅ လ 2500GB — ၁၆,၀၀၀ ကျပ်\n"
-            "၆ လ 3000GB — ၁၈,၀၀၀ ကျပ်")
+    return "💰 ဈေးနှုန်း\n\n" + "\n".join(
+        f"{myanmar_digits(m)} လ {PLANS[m][0] // GB}GB — "
+        f"{myanmar_digits(f'{PLANS[m][1]:,}')} ကျပ်"
+        for m in sorted(PLANS))
 
 
 def _payment_text():
-    return (f"💳 KPay — {PAY_KPAY} (U Aung Hein Soe)\n"
-            f"💳 Wave — {PAY_WAVE} (Than Zaw Oo)")
+    return "\n".join(f"💳 {label} — {num} ({payee})"
+                      for label, num, payee, _a in PAYMENT_METHODS)
 
 
 def _customer(st, user):
@@ -224,7 +228,9 @@ def _has_key(st, user_id):
 
 
 def _is_owner(user_id):
-    return user_id == OWNER_ID
+    # Instance admin (WWW: @www461) and super-owner both run owner
+    # commands; on KHP ADMIN_ID == OWNER_ID, unchanged.
+    return user_id in (OWNER_ID, ADMIN_ID)
 
 
 async def _react(message):
@@ -257,13 +263,10 @@ PASTE_LINE = "ကူးပြီး Outline app ထဲ paste လုပ်ပါ�
 # prices first, then the 3 TEST servers, try-all-3 guidance, then
 # copy/connect + how-to video. Bought keys keep short PASTE_LINE.
 TRIAL_HEAD = (
-    "➡️ ၁ လ = ၄,၀၀၀ ကျပ်\n"
-    "➡️ ၂ လ = ၇,၀၀၀ ကျပ်\n"
-    "➡️ ၃ လ = ၁၀,၀၀၀ ကျပ်\n"
-    "➡️ ၄ လ = ၁၃,၀၀၀ ကျပ်\n"
-    "➡️ ၅ လ = ၁၆,၀၀၀ ကျပ်\n"
-    "➡️ ၆ လ = ၁၈,၀၀၀ ကျပ်\n\n"
-    "➡️➡️➡️ အောက်မှာ\n"
+    "\n".join(f"➡️ {myanmar_digits(m)} လ = "
+              f"{myanmar_digits(f'{PLANS[m][1]:,}')} ကျပ်"
+              for m in sorted(PLANS))
+    + "\n\n➡️➡️➡️ အောက်မှာ\n"
     "SG 🇸🇬 / JP 🇯🇵 / TH 🇹🇭\n"
     "မတူတဲ့ အစမ်းကီး TEST ဆာဗာ (၃) ခု ပေးထားပါတယ်။\n"
     "၃ ရက် စမ်းသုံးနိုင်ပါတယ်။")
@@ -378,11 +381,12 @@ async def _begin_payment(update, context, st, user, customer, query=None):
     await _show(update, context,
                 f"🧾 {server} — {months} လ{renew} — {price:,} ကျပ်\n\n"
                 "ငွေလွှဲရန် —\n\n"
-                f"💳 KPay — {PAY_KPAY} \n"
-                "     (U Aung Hein Soe)\n\n"
-                f"💳 Wave — {PAY_WAVE}       \n"
-                "     (Than Zaw Oo)\n\n"
-                "Note မှာ \"Payment\" လို့ပဲ \n"
+                + "".join(
+                    f"💳 {label} — {num}"
+                    f"{'       ' if label == 'Wave' else ' '}\n"
+                    f"     ({payee})\n\n"
+                    for label, num, payee, _a in PAYMENT_METHODS)
+                + "Note မှာ \"Payment\" လို့ပဲ \n"
                 "ရေးပြီး လွှဲပေးပါနော်။\n"
                 "လွှဲပြီးရင် Slip ပုံလေး ပို့ပေးပါခင်ဗျ ။ \n"
                 "မိတ်ဆွေနာမည် နဲ့ အဝယ်ကီးလေး \n"
@@ -405,7 +409,7 @@ async def _show_help(update, context, query=None):
                 "/change — Server ပြောင်းရန်\n"
                 "/trial — အစမ်းကီး\n"
                 "/menu — Menu\n\n"
-                "Admin: @KHP25\n"
+                f"Admin: @{OWNER_USERNAME}\n"
                 "မေးစရာရှိရင် အောက်က ခလုတ်ကနေ စာပို့နိုင်ပါတယ်။",
                 HELP_KB, query)
 
@@ -595,9 +599,7 @@ async def _issue_flow(update, context, st, user, customer, months, server,
         await _send(update, context, thank_you(
             customer.get("form"), server, months, plan["named"], old_slip))
     now_ms = int(now_mm().timestamp() * 1000)
-    pay = "KPay" if (slip_ocr or {}).get("recipient") == "U Aung Hein Soe" \
-        else ("Wave" if (slip_ocr or {}).get("recipient") == "Than Zaw Oo"
-              else None)
+    pay = RECIPIENT_TO_PAY.get((slip_ocr or {}).get("recipient"))
     st["issued_keys"].append({
         "tag": plan["tag"], "server": server, "months": months,
         "gb": plan["total_gb"] // GB, "expiry_ms": plan["xui_expiry_ms"],
@@ -623,8 +625,10 @@ async def _issue_flow(update, context, st, user, customer, months, server,
         record_used_txn(txn, {"source": "issued",
                               "buyer": plan["tag"], "server": server})
     d = state_mod.daily(st)
-    d["kpay" if pay == "KPay" else "wave"] += plan["price"] \
-        if not is_credit else 0
+    _bucket = {"KPay": "kpay", "Wave": "wave",
+               "AYApay": "aya"}.get(pay, "wave")
+    d[_bucket] = d.get(_bucket, 0) + (plan["price"]
+                                      if not is_credit else 0)
     d["sales"].append({
         "name": customer.get("name", "Customer"), "server": server,
         "months": months, "amount": plan["price"],
@@ -726,10 +730,10 @@ async def _escalate(update, context, st, user, customer, reason,
                 "ပြောလို့ရပါဗျ။")
     try:
         if photo_path and os.path.exists(photo_path):
-            await context.bot.send_photo(chat_id=OWNER_ID, photo=open(
+            await context.bot.send_photo(chat_id=ADMIN_ID, photo=open(
                 photo_path, "rb"), caption=caption)
         else:
-            await context.bot.send_message(chat_id=OWNER_ID, text=caption)
+            await context.bot.send_message(chat_id=ADMIN_ID, text=caption)
     except Exception as exc:  # noqa: BLE001
         log.warning("escalate to owner failed: %s", exc)
     return pid
@@ -757,7 +761,7 @@ async def _alert_owner(context, st, user_id, customer, kind, reason, did):
         del alerts[:max(0, len(alerts) - _ALERT_MAX)]
         state_mod.save(st)
         await context.bot.send_message(
-            chat_id=OWNER_ID,
+            chat_id=ADMIN_ID,
             text=f"🔴 ထူးခြားချက် — {_owner_who(customer, user_id)} — "
                  f"{reason} — {did}")
         return True
@@ -815,6 +819,9 @@ def _trial_links_current():
     them when they sit on the CURRENT sales servers (share host
     matches PANELS) — stale links on old servers must never go
     to customers (2026-12-19 02:50: 3-day trial command)."""
+    if IS_WWW:
+        return all((TRIAL_LINKS.get(server) or "").startswith("ss://")
+                   for server in ("SG", "JP", "TH"))
     from urllib.parse import urlparse
     for server in ("SG", "JP", "TH"):
         link = TRIAL_LINKS.get(server) or ""
@@ -1104,8 +1111,9 @@ async def cmd_version(update, context):
     runtime_line = (f"{counts['runtime']:,}"
                     if counts["runtime"] is not None else "မရှိပါ")
     await _send(update, context,
-                f"🤖 KHP Sales Bot v{VERSION}\n"
-                f"• seed txns: {seed_line}\n"
+                f"🤖 {VERSION_LABEL} v{VERSION}\n"
+                + ("• instance: www\n" if IS_WWW else "")
+                + f"• seed txns: {seed_line}\n"
                 f"• runtime txns: {runtime_line}\n"
                 f"• state ထဲ ထုတ်ပြီးသား ကီး: {counts['state']}\n"
                 # (v1.2.13) QR decoding needs OpenCV on the VPS —
@@ -1125,8 +1133,10 @@ async def _boot_check(app):
     # only in the owner's chat scope (hidden from customers).
     try:
         await app.bot.set_my_commands(CUSTOMER_COMMANDS)
-        await app.bot.set_my_commands(
-            OWNER_COMMANDS, scope=BotCommandScopeChat(chat_id=OWNER_ID))
+        for _uid in {ADMIN_ID, OWNER_ID}:
+            await app.bot.set_my_commands(
+                OWNER_COMMANDS,
+                scope=BotCommandScopeChat(chat_id=_uid))
     except Exception as exc:  # noqa: BLE001
         log.warning("set_my_commands failed: %s", exc)
     counts = txn_counts(st)
@@ -1138,7 +1148,7 @@ async def _boot_check(app):
                   "slips will NOT be caught", counts["seed_error"])
         try:
             await app.bot.send_message(
-                chat_id=OWNER_ID,
+                chat_id=ADMIN_ID,
                 text="🔴 Bot စတင်တာ seed မပါဘူးဗျ — သုံးပြီးသား slip "
                      f"တွေကို စစ်လို့ မရဘူးဗျ ({counts['seed_error']}) — "
                      "အလိမ်ခံနိုင်တယ်ဗျ၊ ရောင်းတာ ရပ်ထားပြီး seed ကို "
@@ -1168,8 +1178,10 @@ async def cmd_sales(update, context):
                      f"{s['amount']:,} ကျပ် ({s['pay']})")
         lines.append("")
     lines.append("Base Line:")
-    lines.append(f"• Total Kpay = {d['kpay']:,} ကျပ်")
-    lines.append(f"• Total wave = {d['wave']:,} ကျပ်")
+    lines.append(f"• Total Kpay = {d.get('kpay', 0):,} ကျပ်")
+    lines.append(f"• Total wave = {d.get('wave', 0):,} ကျပ်")
+    if IS_WWW:
+        lines.append(f"• Total AYApay = {d.get('aya', 0):,} ကျပ်")
     lines.append("")
     notes = []
     for s in d["swaps"]:
@@ -1222,7 +1234,10 @@ async def cmd_ok(update, context):
         await _send(update, context, "သုံးပုံ — /ok <id> <SG|JP|TH> <လ>")
         return
     if server not in ("SG", "JP", "TH") or months not in PLANS:
-        await _send(update, context, "ဆာဗာ SG/JP/TH၊ လ ၁-၆ ပဲ ရပါတယ်ဗျ။")
+        _hint = ("၁-၆" if sorted(PLANS) == [1, 2, 3, 4, 5, 6] else
+                 "/".join(myanmar_digits(m) for m in sorted(PLANS)))
+        await _send(update, context,
+                    f"ဆာဗာ SG/JP/TH၊ လ {_hint} ပဲ ရပါတယ်ဗျ။")
         return
     p = next((x for x in st.get("pending_slips", []) if x["id"] == pid),
              None)
@@ -1402,7 +1417,7 @@ async def cmd_broadcast(update, context):
         return
     msg = text[1].strip()
     count = len(st.get("customers", {}))
-    st["broadcast_pending"][str(OWNER_ID)] = {
+    st["broadcast_pending"][str(update.effective_user.id)] = {
         "text": msg, "count": count,
         "at_ms": int(now_mm().timestamp() * 1000)}
     state_mod.save(st)
@@ -1573,7 +1588,9 @@ async def on_callback(update, context):
         await query.edit_message_text("ဟုတ်ကဲ့ဗျ၊ ပယ်ဖျက်လိုက်ပါပြီနော် 😊",
                                       reply_markup=MAIN_MENU)
     elif data == "bc:yes":
-        pending = st.get("broadcast_pending", {}).pop(str(OWNER_ID), None)
+        if not _is_owner(user.id):
+            return
+        pending = st.get("broadcast_pending", {}).pop(str(user.id), None)
         state_mod.save(st)
         if not pending:
             await query.edit_message_text("ပို့စရာ စာ မရှိတော့ပါ။")
@@ -1591,7 +1608,9 @@ async def on_callback(update, context):
             f"✅ ပို့ပြီးပါပြီ — {sent} ယောက် ပို့ရပြီး၊ "
             f"{failed} ယောက် ပို့မရပါ။")
     elif data == "bc:no":
-        st.get("broadcast_pending", {}).pop(str(OWNER_ID), None)
+        if not _is_owner(user.id):
+            return
+        st.get("broadcast_pending", {}).pop(str(user.id), None)
         state_mod.save(st)
         await query.edit_message_text("ဟုတ်ကဲ့ဗျ၊ ပယ်ဖျက်လိုက်ပါပြီနော် 😊")
 
@@ -1634,7 +1653,7 @@ async def on_text(update, context):
         state_mod.save(st)
         try:
             await context.bot.send_message(
-                chat_id=OWNER_ID,
+                chat_id=ADMIN_ID,
                 text=f"📩 Support — {_owner_who(customer, user.id)}\n"
                      f"{text[:1000]}")
         except Exception as exc:  # noqa: BLE001
@@ -1724,6 +1743,10 @@ async def on_photo(update, context):
 
     caption = message.caption or ""
     months = detect_months(caption) or customer.get("months")
+    if months not in PLANS:
+        # e.g. "4 လ" captioned on WWW (no 4-month tier) — the
+        # slip amount decides, never a plan that does not exist.
+        months = None
     server = detect_server(caption) or customer.get("server")
     if months:
         customer["months"] = months
@@ -1894,6 +1917,35 @@ async def on_photo(update, context):
             "fraud_date_mismatch", "QR DATE MISMATCH",
             "QR ရက်စွဲနဲ့ ပုံပေါ်က ရက်စွဲ မကိုက်ဘူးဗျ — "
             "slip အသစ်လေး ပို့ပေးပါဗျ 🙏")
+        return
+    # (5a) AYApay slip (WWW only, v1.5.0): no QR cross-check
+    # exists for AYApay, so it is NEVER auto-issued — however
+    # clean amount/recipient/txn read. It goes to /pending with
+    # the reason stated; the admin's vision + /ok decides (the
+    # fraud choke point still runs on that /ok). Fraud gates
+    # (1)-(5) above already rejected reused/expired/mismatched
+    # slips definitively.
+    if ocr.get("aya"):
+        await _status_edit(context, update.effective_chat.id,
+                           status_msg,
+                           "⏳ Slip လေး လက်ခံရရှိပါပြီဗျ။ AYApay slip "
+                           "လေးမို့ Admin ကိုယ်တိုင် စစ်ဆေးနေပါတယ်နော် — "
+                           "အတည်ပြုပြီးတာနဲ့ Key လေး ချက်ချင်း "
+                           "ပို့ပေးပါ့မယ်ဗျ၊ ခဏလေး စောင့်ပေးပါနော် 🙏",
+                           reply_markup=MAIN_MENU)
+        pid = await _escalate(
+            update, context, st, user, customer,
+            "AYAPAY SLIP — manual verify only (no QR cross-check; "
+            "amount/recipient/txn as read in caption) — /ok after "
+            "vision check, /no if unsure",
+            slip_ocr=ocr, photo_path=path)
+        await _alert_owner(context, st, user.id, customer, "pending",
+                           f"slip #{pid} AYApay — Admin ကိုယ်တိုင် "
+                           f"စစ်ပေးပါဗျ",
+                           f"ဝယ်သူ စောင့်နေပါတယ် — /ok {pid} SG 3 နဲ့ "
+                           f"ထုတ်ပေးလို့ရသလို၊ /no {pid} နဲ့ "
+                           f"မထုတ်ဘူးလို့လည်း ပြောလို့ရပါဗျ")
+        state_mod.save(st)
         return
     # (5b) Wrong slip (SBH II: the AYA Topup case) — an amount is
     # printed but it is NOT a plan amount, and there is no recipient
@@ -2247,7 +2299,7 @@ async def pending_job(context):
         nag += (f" — /ok {p['id']} SG 3 နဲ့ ထုတ်ပေးလို့ရသလို၊ "
                 f"/no {p['id']} နဲ့ မထုတ်ဘူးလို့လည်း ပြောလို့ရပါဗျ 🙏")
         try:
-            await context.bot.send_message(chat_id=OWNER_ID, text=nag)
+            await context.bot.send_message(chat_id=ADMIN_ID, text=nag)
         except Exception:
             pass
     if changed:
@@ -2291,7 +2343,7 @@ async def health_job(context):
                 changed = True
                 try:
                     await context.bot.send_message(
-                        chat_id=OWNER_ID,
+                        chat_id=ADMIN_ID,
                         text=f"🔴 {label} ဆာဗာ ကျသွားပါပြီ / "
                              f"ဝင်မရတော့ပါ — အရေးပေါ် စစ်ဆေးပေးပါ။")
                 except Exception:
@@ -2302,7 +2354,7 @@ async def health_job(context):
                 changed = True
                 try:
                     await context.bot.send_message(
-                        chat_id=OWNER_ID,
+                        chat_id=ADMIN_ID,
                         text=f"🔴 {label} ဆာဗာ မကောင်းသေးပါဘူး — "
                              f"ဝင်မရသေးပါ။")
                 except Exception:
@@ -2313,7 +2365,7 @@ async def health_job(context):
                 changed = True
                 try:
                     await context.bot.send_message(
-                        chat_id=OWNER_ID,
+                        chat_id=ADMIN_ID,
                         text=f"✅ {label} ဆာဗာ ပြန်ကောင်းသွားပါပြီ။")
                 except Exception:
                     pass
@@ -2384,7 +2436,7 @@ async def digest_job(context):
     lines.append(f"Slip စစ်ချက် — ခွင့်ပြု {approved} ခု၊ "
                  f"မပေး {rejected} ခု")
     try:
-        await context.bot.send_message(chat_id=OWNER_ID,
+        await context.bot.send_message(chat_id=ADMIN_ID,
                                        text="\n".join(lines))
     except Exception:
         return
