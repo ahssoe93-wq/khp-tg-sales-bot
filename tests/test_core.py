@@ -2376,7 +2376,7 @@ class TestSalesServersV1218(unittest.TestCase):
 
     def test_panels_match_family_panel_sales_servers(self):
         from bot.config import PANELS, VERSION
-        self.assertEqual(VERSION, "1.4.0")
+        self.assertEqual(VERSION, "1.5.0")
         self.assertEqual(PANELS["SG"]["label"], "PRE6S (SG)")
         self.assertEqual(PANELS["SG"]["kind"], "xui")
         self.assertEqual(PANELS["SG"]["share_host"],
