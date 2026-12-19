@@ -18,7 +18,9 @@ import string
 import subprocess
 import unicodedata
 
-from .config import AMOUNT_TO_MONTHS, GB, PLANS
+from .config import (AMOUNT_TO_MONTHS, BOT_DISPLAY, BRAND, BRAND_OUTLINE,
+                     BRAND_SHORT, GB, IS_WWW, OWNER_USERNAME,
+                     PAYMENT_METHODS, PLANS, RECIPIENT_TO_PAY)
 
 log = logging.getLogger("khp_bot")
 
@@ -225,12 +227,21 @@ def _parse_ocr_text(text):
                 break
     low = norm_text.lower()
     recipient = None
-    if "aung hein soe" in low or "u aung hein" in low:
-        recipient = "U Aung Hein Soe"
-    elif "than zaw oo" in low:
-        recipient = "Than Zaw Oo"
+    # Per-instance payees, in config order (WWW KPay "U Chan
+    # Hlaing Soe" must win over the Wave "Chan Hlaing Soe" inside
+    # it). KHP aliases/order are the v1.4.0 rules verbatim.
+    for _label, _num, payee, aliases in PAYMENT_METHODS:
+        if any(a in low for a in aliases):
+            recipient = payee
+            break
+    # AYApay (WWW only): brand markers or the AYA payee. AYA slips
+    # are NEVER auto-issued (no QR cross-check exists for them) —
+    # handlers route them to /pending for a human /ok.
+    aya = bool(IS_WWW and (RECIPIENT_TO_PAY.get(recipient) == "AYApay"
+                           or "ayapay" in low or "aya pay" in low
+                           or "aya bank" in low))
     return {"amount_ks": amount_ks, "date": date, "recipient": recipient,
-            "norm_text": norm_text}
+            "aya": aya, "norm_text": norm_text}
 
 
 def _score_parsed(parsed, text_len):
@@ -252,9 +263,9 @@ def ocr_slip(path):
     """OCR a slip photo with tesseract (mya+eng, preprocessed).
     Wave receipts print the amount in Myanmar digits; KBZPay in Latin.
     Returns dict with amount_ks, date, recipient, raw_text, confident,
-    qr_text, qr_check, qr_date, qr_date_mismatch.
-    Confident = amount is a plan amount (4000/7000/10000) AND the
-    recipient is U Aung Hein Soe or Than Zaw Oo."""
+    qr_text, qr_check, qr_date, qr_date_mismatch, aya.
+    Confident = amount is a plan amount AND the recipient is one of
+    this instance's payees (config PAYMENT_METHODS)."""
     out = {"amount_ks": None, "date": None, "recipient": None,
            "raw_text": "", "confident": False}
     # QR first: it must run even when OCR fails (tesseract missing etc.)
@@ -303,11 +314,12 @@ def ocr_slip(path):
             all_cands |= _txn_numbers_ocr(best_text)
         except Exception:
             best = {"amount_ks": None, "date": None, "recipient": None,
-                    "norm_text": ""}
+                    "aya": False, "norm_text": ""}
             best_text = ""
     out["amount_ks"] = best["amount_ks"]
     out["date"] = best["date"]
     out["recipient"] = best["recipient"]
+    out["aya"] = bool(best.get("aya"))
     out["raw_text"] = best_text.translate(MYA_DIGITS)
     norm_text = best["norm_text"]
     # The txn union across ALL variants (v1.2.13): the fraud check
@@ -725,7 +737,8 @@ def slip_txn_sets(ocr):
 
     Complete = usable as the payment's txn: the QR tid (exact
     decode), a 20-digit OCR run (KBZPay), or a 10-digit OCR run
-    on a Wave slip (recipient Than Zaw Oo). Fragments = 10-digit
+    on a Wave/AYApay slip (this instance's Wave/AYA payee).
+    Fragments = 10-digit
     OCR runs on a KBZPay slip — OCR splitting the 20-digit txn
     in two (live 2026-12-03 23:31: a screenshot re-send read
     '01004354071028280707' as '0100435407' + '1028280707'; both
@@ -741,7 +754,8 @@ def slip_txn_sets(ocr):
         if len(d) == 20:
             complete.add(d)
         elif len(d) == 10:
-            if ocr.get("recipient") == "Than Zaw Oo":
+            if RECIPIENT_TO_PAY.get(ocr.get("recipient")) in (
+                    "Wave", "AYApay"):
                 complete.add(d)
             else:
                 fragments.add(d)
@@ -974,7 +988,8 @@ def decode_qr(path):
 # ---------------------------------------------------------------- photo fix
 SLIP_TEXT_MARKERS = ("kbzpay", "kbz pay", "wave", "wavepay", "e-receipt",
                      "transfer", "successful", "အောင်မြင်", "transaction",
-                     "txn", "receipt", "ငွေလွှဲ")
+                     "txn", "receipt", "ငွေလွှဲ") + (
+    ("ayapay", "aya pay") if IS_WWW else ())
 APP_SCREENSHOT_MARKERS = ("outline", "test", "connected", "socks",
                           "internet unavailable", "0 b", "ss://", "vpn",
                           "disconnected", "connecting")
@@ -1001,7 +1016,8 @@ def classify_photo(ocr):
 
 
 _SLIP_BRAND_MARKERS = ("kbzpay", "kbz pay", "wavepay", "wave pay",
-                       "wave money")
+                       "wave money") + (
+    ("ayapay", "aya pay") if IS_WWW else ())
 
 
 def looks_like_slip(ocr):
@@ -1861,10 +1877,10 @@ def classify(text, has_photo=False):
            "how to pay", "ဖေး", "pay", "နံပါတ်", "လွှဲ",
            # (v1.2.16) "kpy" — the customer's shorthand/typo for
            # KPay (Nwe Lay 2026-12-04 22:49: "kpy ပြန်ပေးပါအုံး").
-           "kpy"):
+           "kpy", *(("aya", "ayapay") if IS_WWW else ())):
         out.add("payment_methods")
     if has(t, "kpay", "wave", "ငွေလွှဲ", "ဘယ်လိုပေး", "how to pay",
-           "payment", "slip"):
+           "payment", "slip", *(("aya", "ayapay") if IS_WWW else ())):
         out.add("pay_how")
     if has(t, "ဆာဗာတွေ", "ဘာဆာဗာ", "ဆာဗာဘာလဲ", "ဆာဗာရှိလဲ",
            # (v1.2.15) The plain "which server?" form — "ဘယ်ဆာဗာ"
@@ -2003,19 +2019,40 @@ def form_of(form):
     return ""
 
 
+def myanmar_digits(n):
+    """1234 -> ၁၂၃၄ (Myanmar digits, for customer-facing numbers)."""
+    return str(n).translate(str.maketrans("0123456789", "၀၁၂၃၄၅၆၇၈၉"))
+
+
+def _plan_gb(months):
+    return PLANS[months][0] // GB
+
+
+def _plan_price_mm(months):
+    return myanmar_digits(f"{PLANS[months][1]:,}")
+
+
 def price_short():
-    return ("၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
-            "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
-            "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။")
+    # First three tiers, as v1.4.0 (KHP 4/5/6 and WWW 6 live in
+    # the menu price list, not in these short replies).
+    lines = [f"{myanmar_digits(m)} လ {_plan_gb(m)}GB က "
+             f"{_plan_price_mm(m)} ကျပ်"
+             for m in sorted(PLANS)[:3]]
+    return "\n".join(lines) + " ပါ။"
+
+
+def pay_methods_line():
+    """'KPay / Wave' (KHP) / 'KPay / Wave / AYApay' (WWW)."""
+    return " / ".join(label for label, _n, _p, _a in PAYMENT_METHODS)
 
 
 # The payment numbers block — ONE source of truth (v1.2.10):
 # payment_methods_reply and the Mytel answer share it, so the
 # numbers can never drift between two copies.
 PAYMENT_DETAILS = (
-    "💳 KPay — 09763423467 (U Aung Hein Soe)\n"
-    "💳 Wave — 09668560403 (Than Zaw Oo)\n\n"
-    "လွဲပြီးရင် slip လေး ပို့ပေးပါဗျ 🙏\n\n"
+    "\n".join(f"💳 {label} — {num} ({payee})"
+              for label, num, payee, _a in PAYMENT_METHODS)
+    + "\n\nလွဲပြီးရင် slip လေး ပို့ပေးပါဗျ 🙏\n\n"
     "Note မှာ \"Payment\" ပဲ ရေးပေးပါနော်။")
 
 
@@ -2037,12 +2074,10 @@ def payment_methods_reply(head):
 # trial keys, and what to do next. No trial-key links — /start
 # already shows them.
 GREETING_INTRO = (
-    "မင်္ဂလာပါဗျ 😊 ကျွန်တော် KHP - 25 BOT ပါဗျ — Outline VPN "
+    f"မင်္ဂလာပါဗျ 😊 ကျွန်တော် {BOT_DISPLAY} ပါဗျ — Outline VPN "
     "ကီးလေးတွေ ရောင်းပေးပါတယ်ဗျ။\n\n"
     "SG 🇸🇬 / JP 🇯🇵 / TH 🇹🇭 ၃ ခုရှိပါတယ်ဗျ။\n"
-    "၁ လ 400GB က ၄,၀၀၀ ကျပ်\n"
-    "၂ လ 1000GB က ၇,၀၀၀ ကျပ်\n"
-    "၃ လ 1500GB က ၁၀,၀၀၀ ကျပ် ပါ။\n\n"
+    + price_short() + "\n\n"
     "အစမ်းကီးလေးလည်း အရင် စမ်းကြည့်လို့ရပါတယ်ဗျ 😊 "
     "ဝယ်ချင်ရင် 'ကီးဝယ်ချင်လို့' လို့ ပြောပေးပါနော်။")
 
@@ -2195,7 +2230,11 @@ def trial_returner_message(head):
         f"{head}၊ အစမ်းကီးလေးသုံးပြီးပြီထင်တယ်နော် 😊",
         "",
         "ဘယ်ကီးလေး ဝယ်မလဲ — အစ်ကို့နာမည်နဲ့ ကီးထုတ်ပေးပါမယ်။",
-        "၁ လ ၄၀၀၀ ကျပ် / ၂ လ ၇၀၀၀ ကျပ် / ၃ လ ၁၀၀၀ ကျပ်။",
+        ("၁ လ ၄၀၀၀ ကျပ် / ၂ လ ၇၀၀၀ ကျပ် / ၃ လ ၁၀၀၀ ကျပ်။"
+         if not IS_WWW else
+         " / ".join(f"{myanmar_digits(m)} လ "
+                    f"{myanmar_digits(PLANS[m][1])} ကျပ်"
+                    for m in sorted(PLANS)[:3]) + "။"),
         "",
         "ဒီနေ့ အစမ်းကီးလေးတွေကို ည ၁၂:၀၀ မတိုင်ခင် စမ်းသုံးပြီး "
         "အဆင်ပြေတဲ့ ဆာဗာ (SG/JP/TH) ကို ဝယ်ယူနိုင်ပါတယ်ဗျ — "
@@ -2331,6 +2370,17 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # the two FB pages by Graph page id. The other CUS groups
         # have no public username, so they are named without a link
         # — never invent a URL.
+        if IS_WWW:
+            return ("reply_only",
+                    ["မဟုတ်ပါဘူးဗျ 😊 ကျွန်တော်တို့က လူလိမ်မဟုတ်ပါဘူးနော် — "
+                     f"{BRAND} ကို ရောင်းနေတာပါ၊ ဝယ်သူတွေ "
+                     "အများကြီး ရှိပါတယ်ဗျ 🙏\n\n"
+                     f"မယုံသေးရင် Admin @{OWNER_USERNAME} ဆီ "
+                     "တိုက်ရိုက် မေးလို့ရပါတယ်ဗျ။\n\n"
+                     "စိတ်ပူတာကို နားလည်ပါတယ်နော် — ကီးလေး သုံးလို့ "
+                     "အဆင်မပြေတာ၊ ငွေနဲ့ ပတ်သက်ပြီး မေးချင်တာ ရှိရင် "
+                     "ပြောပေးပါဗျ၊ သေသေချာချာ ရှင်းပြပေးပါ့မယ်နော်။"],
+                    None)
         return ("reply_only",
                 ["မဟုတ်ပါဘူးဗျ 😊 ကျွန်တော်တို့က လူလိမ်မဟုတ်ပါဘူးနော် — "
                  "KHP Outline VPN ကို နှစ်နဲ့ချီပြီး ရောင်းနေတာပါ၊ ဝယ်သူတွေ "
@@ -2351,7 +2401,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # fake human name ("စက်ရုပ်မှန်းသိသာတယ်"). Honest deflect —
         # the Page's helper, not a made-up person.
         return ("reply_only",
-                ["ကျွန်တော်က KHP အရောင်းဘက်က ကူညီပေးနေတဲ့ အကူလေးပါဗျ 😊 "
+                [f"ကျွန်တော်က {BRAND_SHORT} အရောင်းဘက်က ကူညီပေးနေတဲ့ အကူလေးပါဗျ 😊 "
                  "ကီးလေး အဆင်ပြေအောင် ကူညီပေးနေပါတယ်နော် — "
                  "ဘာကူညီပေးရမလဲနော်။"], None)
     if "how_to_buy" in intents:
@@ -2361,7 +2411,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                 [f"{head}၊ လွယ်ပါတယ်ဗျ 😊\n\n"
                  f"၁။ ဘယ်ဆာဗာ (SG / JP / TH) နဲ့ ဘယ်နှစ်လ ယူမလဲ "
                  f"ပြောပေးပါ\n"
-                 f"၂။ KPay / Wave နဲ့ ငွေလွှဲပေးပါ\n"
+                 f"၂။ {pay_methods_line()} နဲ့ ငွေလွှဲပေးပါ\n"
                  f"၃။ slip လေး ပို့ပေးပါ — စစ်ပြီးတာနဲ့ ကီးလေး "
                  f"ချက်ချင်း ပို့ပေးပါ့မယ်ဗျ 🙏\n\n"
                  f"{price_short()}\n\n"
@@ -2369,7 +2419,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
                 None)
     if "ai_question" in intents:
         return ("reply_only",
-                ["😄 မှန်ပါတယ်ဗျ — ကျွန်တော်က KHP အရောင်းဘက်က ကူညီပေးနေတဲ့ "
+                [f"😄 မှန်ပါတယ်ဗျ — ကျွန်တော်က {BRAND_SHORT} အရောင်းဘက်က ကူညီပေးနေတဲ့ "
                  "အကူလေးပါဗျ။ ကီးလေး အဆင်ပြေအောင် အကောင်းဆုံး ကူညီပေးနေပါတယ်နော် "
                  "— ဘာကူညီပေးရမလဲနော် 😊"], None)
     # ---- v1.2.17 new-intent replies (Dec 5–11 teaching) --------
@@ -2497,7 +2547,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
     if "unlimited" in intents:
         return ("reply_only",
                 ["ဟုတ်ကဲ့ဗျ 😊\n\n"
-                 "၁ လ 400GB ကနေစပြီး ရှိပါတယ်ဗျ — "
+                 f"၁ လ {_plan_gb(1)}GB ကနေစပြီး ရှိပါတယ်ဗျ — "
                  "ပုံမှန် သုံးစွဲသူ ၂ ယောက်လောက် တစ်လလုံး အဆင်ပြေပြေ "
                  "သုံးလို့ရပါတယ်နော်။\n\n"
                  "ကီးတွေကို GB နဲ့ လူဦးရေ ကန့်ထားလို့ "
@@ -2750,14 +2800,14 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         return ("reply_only",
                 [f"{head}၊ ဝယ်လို့ရပါတယ်ဗျ 😊 Japan TikTok သုံးဖို့ဆိုရင် JP ကီးလေး "
                  f"ဝယ်ရပါမယ်ဗျ — JP server နဲ့ ချိတ်လိုက်ရင် Japan IP ရမှာမို့ "
-                 f"TikTok Japan ကို သုံးလို့ရပါတယ်ဗျ။ တစ်ကီး 4,000 ကျပ်၊ 400GB၊ "
+                 f"TikTok Japan ကို သုံးလို့ရပါတယ်ဗျ။ တစ်ကီး {PLANS[1][1]:,} ကျပ်၊ {_plan_gb(1)}GB၊ "
                  f"၁ လသုံးလို့ရပါတယ်ဗျ။\n\nဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ။"],
                 None)
     if "purpose_th" in intents:
         return ("reply_only",
                 [f"{head}၊ ရပါတယ်ဗျ 😊 Thai location လိုတာဆိုရင် TH ကီးလေး သုံးပါဗျ — "
                  f"TH server နဲ့ ချိတ်လိုက်ရင် Thai IP ရမှာမို့ Thai လိုတဲ့ game / account "
-                 f"တွေ သုံးလို့ရပါတယ်ဗျ။ တစ်ကီး 4,000 ကျပ်၊ 400GB၊ "
+                 f"တွေ သုံးလို့ရပါတယ်ဗျ။ တစ်ကီး {PLANS[1][1]:,} ကျပ်၊ {_plan_gb(1)}GB၊ "
                  f"၁ လသုံးလို့ရပါတယ်ဗျ။\n\nဘယ်နှစ်လယူမလဲနော် — ၁ လ၊ ၂ လ၊ ၃ လ။"],
                 None)
     if "buy_for_other" in intents and not customer.get("key_name"):
@@ -2858,8 +2908,10 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # accepted — say so plainly, then the two methods that are.
         # Checked BEFORE payment_methods: "mytelpay" fires both.
         return ("reply_only",
-                [f"{head}၊ Mytel Pay မရပါဘူးဗျ — KPay နဲ့ Wave ပဲ "
-                 f"ရပါတယ်နော် 😊\n\n" + PAYMENT_DETAILS],
+                [f"{head}၊ Mytel Pay မရပါဘူးဗျ — "
+                 + ("KPay နဲ့ Wave ပဲ " if not IS_WWW
+                    else f"{pay_methods_line()} ပဲ ")
+                 + f"ရပါတယ်နော် 😊\n\n" + PAYMENT_DETAILS],
                 None)
     if "payment_methods" in intents:
         # (v1.2.10, live 2026-12-03 23:17: "ဘာနဲ့ငွေပို့ရမလဲ" mid-buy-flow
@@ -2954,7 +3006,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # "ကီးခဏခဏလဲထိလာ" (SBH II) — one key lasts the whole month.
         return ("reply_only",
                 [f"{head}၊ မလဲရပါဘူးဗျ 😊 တစ်ကီးတည်းနဲ့ တစ်လလုံး သုံးလို့ရပါတယ်နော် — "
-                 f"၁ လ 400GB ကီးလေးဆိုရင် တစ်လပြည့်မှ ဒါမှမဟုတ် 400GB ကုန်မှ "
+                 f"၁ လ {_plan_gb(1)}GB ကီးလေးဆိုရင် တစ်လပြည့်မှ ဒါမှမဟုတ် {_plan_gb(1)}GB ကုန်မှ "
                  f"ကီးအသစ်လဲရတာပါဗျ။ နေ့တိုင်း ကီးလဲနေရတာမျိုး မရှိပါဘူးနော်။"],
                 None)
     if "what_is_vpn" in intents:
@@ -2962,13 +3014,16 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # first, in 2–3 short lines, THEN the prices briefly, and
         # ask if they want to buy. Never prices only.
         return ("reply_only",
-                [f"{head}၊ KHP Outline VPN လေးပါဗျ 😊\n\n"
+                [f"{head}၊ {BRAND_OUTLINE} လေးပါဗျ 😊\n\n"
                  f"Outline (Shadowsocks) VPN လေးပါ — SG / JP / TH ဆာဗာ ၃ ခု "
                  f"ရှိပြီး၊ Facebook / YouTube / TikTok နဲ့ ပိတ်ထားတဲ့ site တွေ "
                  f"ဖွင့်လို့ရပါတယ်ဗျ။ ဖုန်းမှာရော ကွန်ပျူတာမှာရော "
                  f"သုံးလို့ရပါတယ်နော်။\n\n"
-                 f"စျေးလေးကတော့ ၁ လ 400GB ၄,၀၀၀ ကျပ်၊ ၂ လ 1000GB ၇,၀၀၀ ကျပ်၊ "
-                 f"၃ လ 1500GB ၁၀,၀၀၀ ကျပ်ပါဗျ။\n\n"
+                 "စျေးလေးကတော့ "
+                 + "၊ ".join(f"{myanmar_digits(m)} လ {_plan_gb(m)}GB "
+                             f"{_plan_price_mm(m)} ကျပ်"
+                             for m in sorted(PLANS)[:3])
+                 + "ပါဗျ။\n\n"
                  f"ဝယ်ချင်ရင် ပြောပေးနော် — ဘယ်ဆာဗာ ယူမလဲနော် 😊"],
                 None)
     if "how_to_use" in intents:
@@ -2977,7 +3032,7 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # Outline, CONNECT. A real answer, never a checking line.
         return ("reply_only",
                 [f"{head}၊ လွယ်ပါတယ်ဗျ 😊\n\n"
-                 f"၁။ ကီးလေး ဝယ်ပါ (၁ လ 400GB ၄,၀၀၀ ကျပ်ပါဗျ)\n"
+                 f"၁။ ကီးလေး ဝယ်ပါ (၁ လ {_plan_gb(1)}GB {_plan_price_mm(1)} ကျပ်ပါဗျ)\n"
                  f"၂။ ကီးလေးကို copy ကူးပါ\n"
                  f"၃။ Outline VPN app ကို ဖွင့်ပြီး + ကို နှိပ်ပါ\n"
                  f"၄။ Paste လုပ်ပြီး CONNECT နှိပ်ပါ — အစိမ်းရောင် "
@@ -3005,10 +3060,10 @@ def decide(customer, intents, months, server, slip_ocr, ctx):
         # usage allowance, nothing else. Internet is still NOT
         # free: the phone needs its own data/wifi to connect.
         return ("reply_only",
-                [f"{head}၊ 400GB ဆိုတာ ဒီကီးနဲ့ တစ်လအတွင်း "
+                [f"{head}၊ {_plan_gb(1)}GB ဆိုတာ ဒီကီးနဲ့ တစ်လအတွင်း "
                  f"သုံးလို့ရတဲ့ ပမာဏဗျ 😊\n\n"
-                 f"၁ လ ကီးလေးဆိုရင် 400GB ပါတယ်ဗျ — တစ်လအတွင်း "
-                 f"400GB အထိ သုံးလို့ရပါတယ်နော်။\n\n"
+                 f"၁ လ ကီးလေးဆိုရင် {_plan_gb(1)}GB ပါတယ်ဗျ — တစ်လအတွင်း "
+                 f"{_plan_gb(1)}GB အထိ သုံးလို့ရပါတယ်နော်။\n\n"
                  f"အင်တာနက် Free သုံးရတာတော့ မဟုတ်ပါဘူးဗျ — ဖုန်းမှာ "
                  f"data/wifi ရှိမှ ချိတ်သုံးလို့ရပါတယ်နော်။\n\n"
                  f"ကီးလေး ဝယ်ချင်ရင် ဘယ်ဆာဗာ ယူမလဲနော် — SG / JP / TH 😊"],
@@ -3176,6 +3231,3 @@ def plan_key(customer, months, server, user_id=None):
             "marzban_expire": marz_exp, "xui_expiry_ms": xui_exp}
 
 
-def myanmar_digits(n):
-    """1234 -> ၁၂၃၄ (Myanmar digits, for customer-facing numbers)."""
-    return str(n).translate(str.maketrans("0123456789", "၀၁၂၃၄၅၆၇၈၉"))
