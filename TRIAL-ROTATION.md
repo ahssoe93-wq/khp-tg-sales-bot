@@ -79,3 +79,19 @@ Helper: `H=~/workspace/custom-connectors/custom.khp-panel-api/bin/khp_panel_api.
   fall back to native panels.
 - Never rotate the Telegram auto-reply trial keys or touch customer keys
   in this job — Sale Bot trial keys only.
+
+## WWW Sale Bot trial keys (@WWWoutlineVPNSales_Bot)
+
+Same rules as above, WWW instance: servers SG WWW-PREMIUM8 id 85,
+TH TH157-OUTLINE (www93 entry) id 68, JP WWW+SBH-JP2 id 87.
+Names `WWWBotTrialSG/TH/JP`, 200GB, 3 days, `dont_count`, issued
+with the **www93 scoped Panel token only** (meta `api_token:www93`,
+read server-side on sg1 — never the admin token, never in chat).
+Links live only in `/opt/www-sales-bot/trial-links.env` on sg1
+(chmod 600, `TRIAL_LINK_SG/TH/JP`), loaded by the www-sales-bot
+unit; never commit WWW trial links to the repo. Diagnose
+test-connect each key before wiring, keep still-valid old keys,
+report key names only. Daily rotation cron for WWW: not yet
+created (2026-12-19) — create when user orders.
+First issue 2026-12-19: WWWBotTrialSG/TH/JP__22_12_2026, all
+diagnose test_connect OK.
