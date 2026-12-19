@@ -16,7 +16,8 @@ so nothing is lost on restart.
              buyer_name, swapped_ms, reason}],
   "server_down": {"SG": {"since_ms": ...}, ...},
   "server_down_notified": [{user_id, name, server, notified_ms}],
-  "daily": {"YYYY-MM-DD": {"kpay": int, "wave": int, "sales": [..],
+  "daily": {"YYYY-MM-DD": {"kpay": int, "wave": int, "aya": int,
+                           "sales": [..],
                            "swaps": [..]}},
   "broadcast_pending": {owner_id: {text, count, at_ms}}  (confirm step)
 }
@@ -71,4 +72,5 @@ def daily(st):
     """Today's daily-sales bucket (created on demand)."""
     key = today_key()
     return st["daily"].setdefault(
-        key, {"kpay": 0, "wave": 0, "sales": [], "swaps": []})
+        key, {"kpay": 0, "wave": 0, "aya": 0, "sales": [],
+              "swaps": []})
