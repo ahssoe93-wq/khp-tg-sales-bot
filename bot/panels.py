@@ -13,6 +13,13 @@ matters. The api_token is read read-only from the Panel DB meta
 table at call time (rotation auto-follows) and is never logged.
 PANEL_API_BASE / PANEL_API_TOKEN / PANEL_DB_PATH env overrides
 exist for tests and local runs.
+
+v1.5.0 reseller instances: PANEL_TOKEN_USERNAME=<reseller>
+(e.g. www93) reads that reseller's scoped token from Panel DB
+meta key 'api_token:<username>' (Panel v6.3.43 storage, verified
+live) — NEVER the admin 'api_token'. PANEL_API_TOKEN env still
+wins when set. With neither set, the admin token is read exactly
+as before (KHP instance).
 """
 import datetime
 import json
@@ -39,19 +46,24 @@ def _token():
     tok = os.environ.get("PANEL_API_TOKEN") or ""
     if tok:
         return tok
+    username = (os.environ.get("PANEL_TOKEN_USERNAME") or "").strip()
+    # Reseller instance: scoped token only. A missing scoped token
+    # is a hard error — falling back to the admin token would let
+    # a reseller bot act as admin.
+    key = "api_token:%s" % username if username else "api_token"
     try:
         db = sqlite3.connect("file:%s?mode=ro" % PANEL_DB_PATH,
                              uri=True, timeout=5)
         try:
             row = db.execute(
-                "SELECT value FROM meta WHERE key='api_token'"
+                "SELECT value FROM meta WHERE key=?", (key,)
             ).fetchone()
         finally:
             db.close()
     except Exception as exc:  # noqa: BLE001
         raise PanelApiError("panel token unreadable: %s" % exc)
     if not row or not row[0]:
-        raise PanelApiError("panel api_token missing")
+        raise PanelApiError("panel %s missing" % key)
     return row[0]
 
 
